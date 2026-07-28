@@ -1,8 +1,10 @@
-import json
+import sys
 import time
 import random
 import uuid
+import struct
 from datetime import datetime, timezone
+import log_pb2
 
 # --- CONFIGURATION ---
 LOGS_PER_SECOND = 20
@@ -66,29 +68,45 @@ def generate_log():
     dynamic_vars = generate_dynamic_vars()
     message = template.format(**dynamic_vars)
 
-    log_entry = {
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "service": service,
-        "level": level,
-        "trace_id": trace_id,
-        "message": message,
-        "metadata": {
-            "ip": dynamic_vars["ip"],
-            "retry_count": random.randint(0, 3) if level in ["WARN", "ERROR"] else 0
-        }
-    }
-    
-    return log_entry
+    # log_entry = {
+    #     "timestamp": datetime.now(timezone.utc).isoformat(),
+    #     "service": service,
+    #     "level": level,
+    #     "trace_id": trace_id,
+    #     "message": message,
+    #     "metadata": {
+    #         "ip": dynamic_vars["ip"],
+    #         "retry_count": random.randint(0, 3) if level in ["WARN", "ERROR"] else 0
+    #     }
+    # }
+    log_entry_data = log_pb2.log_entry()
+
+    log_entry_data.timestamp.GetCurrentTime()
+    log_entry_data.service = service
+    log_entry_data.level = level
+    log_entry_data.trace_id = trace_id
+    log_entry_data.message = message
+    log_entry_data.metadata.ip = dynamic_vars["ip"]
+    log_entry_data.metadata.retry_count = random.randint(0, 3) if level in ["WARN", "ERROR"] else 0
+
+    return log_entry_data.SerializeToString()
 
 if __name__ == "__main__":
-    print("Generating logs...", flush=True)
+    print("Generating logs...", file=sys.stderr, flush=True)
     try:
         while True:
-            log = generate_log()
-            # Outputting raw JSON to stdout so it can be piped to the Bouncer
-            print(json.dumps(log), flush=True)
+            log_bytes = generate_log()
+            
+            # Packing the length of the log into a 4-byte integer ('>I' is for big-endian unsigned int).
+            size_bytes = struct.pack('>I', len(log_bytes))
+            # Including the 4 bytes size
+            sys.stdout.buffer.write(size_bytes)
+            # Write the log
+            sys.stdout.buffer.write(log_bytes)
+
+            sys.stdout.buffer.flush()
             
             # Sleep to throttle the output to the desired logs per second
             time.sleep(1.0 / LOGS_PER_SECOND)
     except KeyboardInterrupt:
-        print("\nSpigot shut down.")
+        print("\nSpigot shut down.", file=sys.stderr)
