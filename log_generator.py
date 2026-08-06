@@ -11,7 +11,13 @@ LOGS_PER_SECOND = 20
 ANOMALY_PROBABILITY = 0.07 # 7% chance of a catastrophic anomaly
 
 SERVICES = ["auth_service", "payment_gateway", "inventory_db", "frontend_api"]
-LEVELS = ["INFO", "DEBUG", "WARN", "ERROR"] 
+LEVEL_MAP = {
+    "INFO": log_pb2.LOG_LEVEL_INFO,
+    "DEBUG": log_pb2.LOG_LEVEL_DEBUG,
+    "WARN": log_pb2.LOG_LEVEL_WARN, 
+    "ERROR": log_pb2.LOG_LEVEL_ERROR,
+    "FATAL": log_pb2.LOG_LEVEL_FATAL
+} 
 
 # --- LOG TEMPLATES ---
 # The {variables} simulate dynamic data that the Bouncer will mask later.
@@ -29,7 +35,7 @@ ANOMALY_TEMPLATES = [
     ("Database connection dropped abruptly from {node} nodes", "inventory_db", "ERROR"),
     ("OOM Killer invoked for process {pid}. Memory limit exceeded.", "payment_gateway", "ERROR"),
     ("SQL Injection attempt detected in payload: {payload}", "frontend_api", "ERROR"),
-    ("FATAL: Master node uncontactable for {latency}ms. Initiating failover.", "inventory_db", "ERROR"),
+    ("FATAL: Master node uncontactable for {latency}ms. Initiating failover.", "inventory_db", "FATAL"),
     ("Invalid signature in JWT token for user {user_id}", "auth_service", "WARN")
 ]
 
@@ -74,22 +80,23 @@ def generate_log():
     #     "level": level,
     #     "trace_id": trace_id,
     #     "message": message,
+    #     "normalised_message": normalised_message,
     #     "metadata": {
     #         "ip": dynamic_vars["ip"],
     #         "retry_count": random.randint(0, 3) if level in ["WARN", "ERROR"] else 0
     #     }
     # }
-    log_entry_data = log_pb2.log_entry()
+    log_entry = log_pb2.LogEntry()
 
-    log_entry_data.timestamp.GetCurrentTime()
-    log_entry_data.service = service
-    log_entry_data.level = level
-    log_entry_data.trace_id = trace_id
-    log_entry_data.message = message
-    log_entry_data.metadata.ip = dynamic_vars["ip"]
-    log_entry_data.metadata.retry_count = random.randint(0, 3) if level in ["WARN", "ERROR"] else 0
+    log_entry.timestamp.GetCurrentTime()
+    log_entry.service = service
+    log_entry.level = LEVEL_MAP.get(level, log_pb2.LOG_LEVEL_UNSPECIFIED)
+    log_entry.trace_id = trace_id
+    log_entry.original_message = message
+    log_entry.metadata.ip = dynamic_vars["ip"]
+    log_entry.metadata.retry_count = random.randint(0, 3) if level in ["WARN", "ERROR", "FATAL"] else 0
 
-    return log_entry_data.SerializeToString()
+    return log_entry.SerializeToString()
 
 if __name__ == "__main__":
     print("Generating logs...", file=sys.stderr, flush=True)

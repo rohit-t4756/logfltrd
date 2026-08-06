@@ -3,15 +3,26 @@ syntax = "proto3";
 package logfltrd;
 
 import "google/protobuf/timestamp.proto";
-message log_entry {
+
+enum LogLevel {
+    LOG_LEVEL_UNSPECIFIED = 0;
+    LOG_LEVEL_INFO = 1;
+    LOG_LEVEL_DEBUG = 2;
+    LOG_LEVEL_WARN = 3;
+    LOG_LEVEL_ERROR = 4;
+    LOG_LEVEL_FATAL = 5;
+}
+
+message LogEntry {
     google.protobuf.Timestamp timestamp = 1;
     string service = 2;
-    string level = 3;
+    LogLevel level = 3;
     string trace_id = 4;
-    string message = 5;
-    message metadata_msg {
+    string original_message = 5;
+    string normalised_message = 6;
+    message MetadataMsg {
         string ip = 1;
         int32 retry_count = 2;
     }
-    metadata_msg metadata = 6; 
+    MetadataMsg metadata = 7; 
 }
