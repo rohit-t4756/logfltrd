@@ -3,8 +3,7 @@ import time
 import random
 import uuid
 import struct
-from datetime import datetime, timezone
-import log_pb2
+from logfltrd import log_pb2
 import argparse
 import os
 
@@ -13,8 +12,9 @@ LOGS_PER_SECOND = 20
 MAX_LOGS = 50000
 ANOMALY_PROBABILITY = 0.07
 THROTTLE_ENABLED = True
-DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
 
+# | ENUMS (pseudo-enums)
 SERVICES = ["auth_service", "payment_gateway", "inventory_db", "frontend_api"]
 LEVEL_NAME_TO_ENUM = {
     "INFO": log_pb2.LOG_LEVEL_INFO,
@@ -24,7 +24,8 @@ LEVEL_NAME_TO_ENUM = {
     "FATAL": log_pb2.LOG_LEVEL_FATAL
 } 
 
-# | Log templates
+# | | Log templates
+# The {placeholders} represent dynamic data that the normaliser masks downstream.
 ROUTINE_TEMPLATES = [
     ("User {user_id} logged in successfully from {ip}", "auth_service", "INFO"),
     ("Token refreshed for user {user_id}", "auth_service", "DEBUG"),
@@ -34,7 +35,6 @@ ROUTINE_TEMPLATES = [
     ("Serving static assets to {ip}", "frontend_api", "DEBUG"),
     ("Rate limit threshold approaching for {ip}", "frontend_api", "WARN")
 ]
-# The {placeholders} represent dynamic data that the normaliser masks downstream.
 ANOMALY_TEMPLATES = [
     ("Database connection dropped abruptly from {node} nodes", "inventory_db", "ERROR"),
     ("OOM Killer invoked for process {pid}. Memory limit exceeded.", "payment_gateway", "ERROR"),
@@ -43,11 +43,16 @@ ANOMALY_TEMPLATES = [
     ("Invalid signature in JWT token for user {user_id}", "auth_service", "WARN")
 ]
 
-# Pool of active requests, so that trace IDs are shared across multiple log entries.
+
+# Pool of 5 active requests, so that trace IDs are shared across multiple log entries.
 active_trace_ids = [str(uuid.uuid4()) for _ in range(5)]
 
 def generate_template_values():
-    """Random values for the {placeholders} in the log templates."""
+    """
+    description: Random values for the {placeholders} in the log templates.
+    args: None
+    out: Dict
+    """
     return {
         "user_id": random.randint(1000, 9999),
         "ip": f"192.168.1.{random.randint(1, 255)}",
@@ -59,11 +64,22 @@ def generate_template_values():
     }
 
 def generate_log():
-    # Periodically replace the oldest trace to simulate requests completing and new ones starting.
+    """
+    description: Generates one log; Uses random to make decisions and populate LogEntry protobuf message
+    calls: 
+        generate_template_values() - Obtains values for variables which are assigned to different message types at runtime
+        GetCurrentTime() - Obtains current time for log_entry.timestamp
+        SerializeToString() - Converts message to bytes
+    args: None
+    out: bytes  (Protobuf .SerializeToString())
+    """
+
+    # Randomly replace the oldest trace to simulate requests completing and new ones starting.
     if random.random() < 0.1:
         active_trace_ids.pop(0)
         active_trace_ids.append(str(uuid.uuid4()))
     
+    # Randomly choose message type and which existing service it belongs to.
     trace_id = random.choice(active_trace_ids)
     is_anomaly = random.random() < ANOMALY_PROBABILITY
 
@@ -71,26 +87,14 @@ def generate_log():
         template, service, level = random.choice(ANOMALY_TEMPLATES)
     else:
         template, service, level = random.choice(ROUTINE_TEMPLATES)
-        # Bias routine logs towards INFO/DEBUG levels to reflect realistic traffic.
+        # Force most routine logs to be INFO or DEBUG to simulate reality
         if random.random() < 0.9:
             level = random.choice(["INFO", "DEBUG"])
 
     template_values = generate_template_values()
     message = template.format(**template_values)
 
-    # LEAVE:
-    # log_entry = {
-    #     "timestamp": datetime.now(timezone.utc).isoformat(),
-    #     "service": service,
-    #     "level": level,
-    #     "trace_id": trace_id,
-    #     "message": message,
-    #     "normalised_message": normalised_message,
-    #     "metadata": {
-    #         "ip": template_values["ip"],
-    #         "retry_count": random.randint(0, 3) if level in ["WARN", "ERROR"] else 0
-    #     }
-    # }
+    # Create log from obtained values
     log_entry = log_pb2.LogEntry()
 
     log_entry.timestamp.GetCurrentTime()
@@ -104,9 +108,15 @@ def generate_log():
     return log_entry.SerializeToString()
 
 def apply_cli_overrides(args):
-    # Module-level settings are reassigned here, so they must be declared global.
+    """
+    description: If CLI call provides arguments, update local config values accordingly
+    calls: None
+    args: args (argparse.ArgumentParser().parse_args())
+    out: None
+    """
+
     global ANOMALY_PROBABILITY, MAX_LOGS, THROTTLE_ENABLED
-    # Compare against None so that an explicit value of 0 (e.g. a clean baseline) is still applied.
+    # Compare against None so that unless explicitly overridden config variables remain the same.
     if args.anomaly_rate is not None:
         ANOMALY_PROBABILITY = args.anomaly_rate
     if args.count is not None:
@@ -115,6 +125,16 @@ def apply_cli_overrides(args):
         THROTTLE_ENABLED = False
 
 if __name__ == "__main__":
+    """
+    description: Initialise argument parser and parse args; Update config vars based on parsed args; Generate MAX_LOGS number of logs.
+    calls: 
+        apply_cli_overrides() - update config vars based on CLI arguments
+        generate_log() - generate a log
+    args: CLI arguments
+    out: None
+    """
+
+    # | | | Initialise Argument parser and update config vars.
     parser = argparse.ArgumentParser()
     parser.add_argument('--anomaly-rate', type=float, help='Probability (0-1) that a log is an anomaly')
     parser.add_argument('--count', type=int, help='Limits the number of logs to "count"')
@@ -126,13 +146,15 @@ if __name__ == "__main__":
     args = parser.parse_args()
     apply_cli_overrides(args)
 
+    # If arguments specify output destination then perform file_io
     if args.output:
         os.makedirs(DATA_DIR, exist_ok=True)
         output_stream = open(os.path.join(DATA_DIR, args.output), 'wb')
     else:
         output_stream = sys.stdout.buffer
 
-    # Resolve these lookups once, outside the loop, to reduce per-iteration overhead.
+    # | | | Log Generation
+    # Optimisation: resolve lookups once, outside the loop
     write_output = output_stream.write
     pack_length_prefix = struct.Struct('>I').pack
     throttle_delay_seconds = 1.0 / LOGS_PER_SECOND
@@ -142,20 +164,21 @@ if __name__ == "__main__":
         for _ in range(MAX_LOGS):
             serialised_log = generate_log()
 
-            # Frame each record as a 4-byte big-endian length prefix followed by the serialised log.
+            # Pack length of the log into a 4-byte integer ('>I' is big-endian unsigned int) and prepend it
             write_output(pack_length_prefix(len(serialised_log)) + serialised_log)
 
-            # In live mode, flush each record and pace output to LOGS_PER_SECOND.
+            # Live mode: flush each log, then sleep to throttle to LOGS_PER_SECOND
             if THROTTLE_ENABLED:
                 output_stream.flush()
                 time.sleep(throttle_delay_seconds)
         output_stream.flush()
     except KeyboardInterrupt:
-        print("\nSpigot shut down.", file=sys.stderr)
+        # Reason: Shutdown using keyboard
+        print("\nGenerator shut down.", file=sys.stderr)
     except BrokenPipeError:
-        # The downstream stage has exited; redirect stdout to devnull to avoid a second error on shutdown.
+        # Reason: Next stage exited; point stdout to devnull so shutdown doesn't raise again
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        print("Downstream closed the pipe. Spigot shut down.", file=sys.stderr)
+        print("Downstream closed the pipe. Generator shut down.", file=sys.stderr)
     finally:
         if args.output:
             output_stream.close()
