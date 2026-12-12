@@ -1,8 +1,15 @@
 import re
+import os
 import sys
-import json
 import struct
+import argparse
 import log_pb2
+from google.protobuf.message import DecodeError
+
+DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
+# Upper bound on a single record. Real log entries are a few hundred bytes, so anything
+# larger indicates a corrupt length prefix.
+MAX_RECORD_SIZE = 1024 * 1024
 
 # 1. Matches the IPv4 pattern while also checking for valid IP
 STRICT_IP_PATTERN = re.compile(
@@ -39,19 +46,49 @@ def normalise_message(message):
 
     return msg
 
-def process_string():
-    print("Normaliser started:", file=sys.stderr)
+def process_stream(input_stream, output_stream, live, verbose):
+    # Resolve these lookups once, outside the loop, to reduce per-iteration overhead.
+    read_input = input_stream.read
+    write_output = output_stream.write
+    length_prefix = struct.Struct('>I')
+
+    print("Normaliser started.", file=sys.stderr)
+    processed = 0
+    skipped = 0
 
     while True:
-        size_bytes = sys.stdin.buffer.read(4)
-        if not size_bytes or len(size_bytes) < 4:  break;  # If there's no size bytes then spigot has stopped sending data.
+        size_bytes = read_input(4)
+        # An empty read is a clean end of stream.
+        if not size_bytes:
+            break
+        # A partial length prefix means the stream was cut off mid-record.
+        if len(size_bytes) < 4:
+            print(f"Truncated length prefix ({len(size_bytes)} of 4 bytes) at end of stream; "
+                  "discarding it.", file=sys.stderr)
+            break
 
-        payload_size = struct.unpack('>I', size_bytes)[0]
+        payload_size = length_prefix.unpack(size_bytes)[0]
+        # An implausible size means the framing itself is corrupt. Later records cannot be
+        # located reliably, so stop rather than read (and allocate) an arbitrary amount.
+        if payload_size > MAX_RECORD_SIZE:
+            print(f"Corrupt length prefix ({payload_size} bytes exceeds {MAX_RECORD_SIZE}); "
+                  "stopping.", file=sys.stderr)
+            break
 
-        payload_bytes = sys.stdin.buffer.read(payload_size)
+        payload_bytes = read_input(payload_size)
+        if len(payload_bytes) < payload_size:
+            print(f"Truncated record ({len(payload_bytes)} of {payload_size} bytes) at end of "
+                  "stream; discarding it.", file=sys.stderr)
+            break
 
         log_entry = log_pb2.LogEntry()
-        log_entry.ParseFromString(payload_bytes)
+        try:
+            log_entry.ParseFromString(payload_bytes)
+        except DecodeError:
+            # The framing is intact, so skip only this record and continue with the next one.
+            skipped += 1
+            print("Undecodable record; skipping it.", file=sys.stderr)
+            continue
 
         # log_entry = {
         #     "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -68,21 +105,66 @@ def process_string():
 
         original_msg = log_entry.original_message
         normalised_msg = normalise_message(original_msg)
-
         log_entry.normalised_message = normalised_msg
 
-        # Print debugs to stderr so they don't interfere with the binary pipe
-        print(f"original msg: {original_msg}", file=sys.stderr)
-        print(f"normalised msg: {normalised_msg}", file=sys.stderr)
+        # Diagnostics go to stderr so they do not interfere with the binary stream.
+        if verbose:
+            print(f"original msg: {original_msg}", file=sys.stderr)
+            print(f"normalised msg: {normalised_msg}", file=sys.stderr)
 
-        forward_bytes = log_entry.SerializeToString()   # Reserialize the message
-        forward_size_bytes = struct.pack('>I', len(forward_bytes))
-        # Write to stdout buffer so the next script in the pipe can ingest it
-        sys.stdout.buffer.write(forward_size_bytes)
-        sys.stdout.buffer.write(forward_bytes)
-        sys.stdout.buffer.flush()
+        # Frame each record as a 4-byte big-endian length prefix followed by the serialised log.
+        forward_bytes = log_entry.SerializeToString()
+        write_output(length_prefix.pack(len(forward_bytes)) + forward_bytes)
 
-    print("Normaliser stopped.", file=sys.stderr)
+        # In live mode, flush each record so the next stage receives it immediately.
+        if live:
+            output_stream.flush()
+        processed += 1
+
+    output_stream.flush()
+    print(f"Normaliser stopped after {processed} records ({skipped} skipped).", file=sys.stderr)
 
 if __name__ == "__main__":
-    process_string()
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--output', metavar='FILENAME',
+                        help='Write records to ./data/FILENAME instead of stdout')
+    parser.add_argument('--quiet', action='store_true',
+                        help='Suppress the per-record original/normalised messages on stderr')
+    args = parser.parse_args()
+
+    if args.output:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        final_path = os.path.join(DATA_DIR, args.output)
+        # Write to a temporary file and rename it into place only once the capture finishes,
+        # so a crash or power failure never leaves a half-written file under the final name.
+        partial_path = final_path + ".partial"
+        output_stream = open(partial_path, 'wb')
+    else:
+        output_stream = sys.stdout.buffer
+
+    completed = False
+    try:
+        # Writing to a file is a batch capture, so per-record flushing is unnecessary.
+        process_stream(sys.stdin.buffer, output_stream,
+                       live=not args.output, verbose=not args.quiet)
+        completed = True
+    except KeyboardInterrupt:
+        # Every record written so far is complete, so a deliberate stop still keeps the capture.
+        completed = True
+        print("\nNormaliser shut down.", file=sys.stderr)
+    except BrokenPipeError:
+        # The downstream stage has exited; redirect stdout to devnull to avoid a second error on shutdown.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        print("Downstream closed the pipe. Normaliser shut down.", file=sys.stderr)
+    finally:
+        if args.output:
+            if completed:
+                # Force the data onto disk before the rename makes it visible.
+                output_stream.flush()
+                os.fsync(output_stream.fileno())
+                output_stream.close()
+                os.replace(partial_path, final_path)
+            else:
+                output_stream.close()
+                print(f"Capture did not complete; partial output left at {partial_path}.",
+                      file=sys.stderr)
