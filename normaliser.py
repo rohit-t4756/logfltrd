@@ -13,13 +13,28 @@ STRICT_IP_PATTERN = re.compile(
 # 2. Matches "payload:" and everything after it
 PAYLOAD_PATTERN = re.compile(r'(?<=payload: ).*')
 
-# 3. Matches any sequence of digits
+# 3. Matches canonical UUIDs (8-4-4-4-12 hex groups)
+UUID_PATTERN = re.compile(
+    r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
+)
+
+# 4. Matches 0x-prefixed hex, or bare hex runs of 8+ chars that mix letters and digits
+#    (the mix requirement keeps ordinary words like "deadline" or "accepted" intact)
+HEX_PATTERN = re.compile(
+    r"\b0[xX][0-9a-fA-F]+\b"
+    r"|\b(?=[0-9a-fA-F]*[a-fA-F])(?=[0-9a-fA-F]*[0-9])[0-9a-fA-F]{8,}\b"
+)
+
+# 5. Matches any sequence of digits
 DIGIT_PATTERN = re.compile(r'\d+')
 
 def normalise_message(message):
-    # Pattern.sub() method is used to strip away volatile data
+    # Pattern.sub() method is used to strip away volatile data.
+    # Order matters: specific patterns must run before DIGIT_PATTERN eats their digits.
     msg = STRICT_IP_PATTERN.sub("[ip]", message)
     msg = PAYLOAD_PATTERN.sub("[PAYLOAD]", msg)
+    msg = UUID_PATTERN.sub("[UUID]", msg)
+    msg = HEX_PATTERN.sub("[HEX]", msg)
     msg = DIGIT_PATTERN.sub("[NUM]", msg)
 
     return msg
