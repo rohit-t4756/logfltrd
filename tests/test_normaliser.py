@@ -3,8 +3,8 @@ import struct
 import unittest
 from contextlib import redirect_stderr
 
-import log_pb2
-from normaliser import MAX_RECORD_SIZE, normalise_message, process_stream
+from logfltrd import log_pb2
+from logfltrd.normaliser import MAX_RECORD_SIZE, normalise_message, process_stream
 
 
 class TestNormaliseMessage(unittest.TestCase):
