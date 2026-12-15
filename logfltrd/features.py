@@ -17,6 +17,9 @@ NUMERIC_COLUMNS = [1, 2, 3]
 # Words, with mask tokens like [NUM] kept whole so they count as one known word
 WORD_PATTERN = re.compile(r"\[[a-z]+\]|\w+")
 
+# Scores below this are anomalies; 0 is the cut-off predict() uses with contamination="auto"
+DEFAULT_THRESHOLD = 0.0
+
 
 # | Feature transformers
 
@@ -104,3 +107,17 @@ def build_pipeline():
         ("features", features),
         ("forest", IsolationForest(contamination="auto", random_state=42)),
     ])
+
+
+def score_rows(model, rows, threshold=DEFAULT_THRESHOLD):
+    """
+    description: Score feature rows and flag anomalies; Shared by training and live scoring so both use the same rule
+    calls:
+        check_is_fitted() - raise NotFittedError if the model has not been fitted
+        decision_function() - anomaly score per row
+    args: model (fitted Pipeline), rows (output of entries_to_rows), threshold (float, scores below it are flagged)
+    out: (scores, is_anomaly); lower scores are more anomalous
+    """
+    check_is_fitted(model)
+    scores = model.decision_function(rows)
+    return scores, scores < threshold

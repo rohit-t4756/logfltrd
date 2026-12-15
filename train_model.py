@@ -1,20 +1,13 @@
-import json
-import struct
-import warnings
-from datetime import datetime, timezone
-from pathlib import Path
-
-import joblib
 import numpy as np
-import sklearn
 from sklearn.metrics import classification_report, confusion_matrix, precision_recall_fscore_support
-from sklearn.utils.validation import check_is_fitted
 
 from logfltrd import log_pb2
-from logfltrd.features import build_pipeline, entries_to_rows
+from logfltrd.features import build_pipeline, entries_to_rows, score_rows
 from logfltrd.log_generator import ANOMALY_TEMPLATES
-from logfltrd.normaliser import MAX_RECORD_SIZE, DecodeError, normalise_message
+from logfltrd.normaliser import normalise_message
 from logfltrd.paths import DATA_DIR, MODEL_DIR
+from logfltrd.utilities.model_persistence import ModelPersistence
+from logfltrd.utilities.reader import Reader
 
 # | Config
 BASELINE_FILE = "train_baseline.bin"
@@ -41,117 +34,6 @@ def is_known_anomaly(message):
     out: bool
     """
     return message.startswith(ANOMALY_PREFIXES)
-
-
-# | Reader
-
-class Reader:
-    """
-    description: Reads length-prefixed LogEntry records from .bin dumps
-    calls: None
-    args: data_dir (folder holding the dumps)
-    out: None
-    """
-
-    def __init__(self, data_dir):
-        self.data_dir = Path(data_dir)
-        self.length_prefix = struct.Struct('>I')
-
-    def read(self, filename):
-        """
-        description: Yield every complete record in a dump; Stop at damage and keep the records before it
-        calls: ParseFromString() - decompile bytes back into a LogEntry
-        args: filename (str, inside data_dir)
-        out: generator of log_pb2.LogEntry
-        """
-        with open(self.data_dir / filename, 'rb') as dump:
-            while True:
-                # Read next log size
-                size_bytes = dump.read(4)
-                # End of stream: no size bytes means the dump is finished
-                if not size_bytes:
-                    return
-
-                # Precaution: Partial size bytes means the dump was cut off mid-record
-                if len(size_bytes) < 4:
-                    print(f"{filename}: truncated length prefix; discarding it.")
-                    return
-
-                payload_size = self.length_prefix.unpack(size_bytes)[0]
-                # Precaution: An implausible size means the framing is corrupt; stop instead of reading an arbitrary amount
-                if payload_size > MAX_RECORD_SIZE:
-                    print(f"{filename}: corrupt length prefix ({payload_size} bytes); stopping.")
-                    return
-
-                # Read payload
-                payload_bytes = dump.read(payload_size)
-                # Precaution: Fewer bytes than the size promised means the dump was cut off mid-record
-                if len(payload_bytes) < payload_size:
-                    print(f"{filename}: truncated record; discarding it.")
-                    return
-
-                log_entry = log_pb2.LogEntry()
-                try:
-                    log_entry.ParseFromString(payload_bytes)
-                except DecodeError:
-                    # Reason: Framing is intact, so skip only this record and continue with the next
-                    print(f"{filename}: undecodable record; skipping it.")
-                    continue
-                yield log_entry
-
-
-# | ModelPersistence
-
-class ModelPersistence:
-    """
-    description: Saves and loads the fitted pipeline with joblib, plus a JSON sidecar describing it
-    calls: None
-    args: model_dir (folder for the model files)
-    out: None
-    """
-
-    def __init__(self, model_dir):
-        self.model_dir = Path(model_dir)
-
-    def _sidecar_path(self, filename):
-        """
-        description: Path of the JSON sidecar that sits next to a model file
-        calls: None
-        args: filename (str, model file name)
-        out: Path
-        """
-        return (self.model_dir / filename).with_suffix(".json")
-
-    def save(self, model, filename, metadata):
-        """
-        description: Write the fitted pipeline and a sidecar with the scikit-learn version and training details
-        calls:
-            joblib.dump() - persist the whole fitted pipeline (vocabularies, scaler stats, trees)
-        args: model (fitted Pipeline), filename (str), metadata (dict of training details)
-        out: Path of the saved model
-        """
-        self.model_dir.mkdir(parents=True, exist_ok=True)
-        model_path = self.model_dir / filename
-        joblib.dump(model, model_path)
-
-        # Reason: joblib files only load reliably with the scikit-learn version that wrote them
-        sidecar = {"sklearn_version": sklearn.__version__, "saved_at": datetime.now(timezone.utc).isoformat(), **metadata}
-        self._sidecar_path(filename).write_text(json.dumps(sidecar, indent=2))
-        return model_path
-
-    def load(self, filename):
-        """
-        description: Load a saved pipeline; Warn if it was saved with a different scikit-learn version
-        calls: joblib.load() - read the fitted pipeline back
-        args: filename (str)
-        out: fitted Pipeline
-        """
-        sidecar_path = self._sidecar_path(filename)
-        if sidecar_path.exists():
-            saved_version = json.loads(sidecar_path.read_text()).get("sklearn_version")
-            if saved_version != sklearn.__version__:
-                warnings.warn(f"{filename} was saved with scikit-learn {saved_version}, but {sklearn.__version__} is installed; scores may differ.", UserWarning)
-        return joblib.load(self.model_dir / filename)
 
 
 # | Trainer
@@ -190,15 +72,11 @@ class Trainer:
     def transform(self, rows):
         """
         description: Score feature rows with the fitted pipeline
-        calls:
-            check_is_fitted() - raise NotFittedError if fit() has not run
-            pipeline.decision_function() - anomaly score per row
+        calls: score_rows() - shared scoring rule; raises NotFittedError if fit() has not run
         args: rows (output of entries_to_rows)
         out: (scores, is_anomaly); lower scores are more anomalous, and a score below 0 is what predict() flags as -1
         """
-        check_is_fitted(self.pipeline)
-        scores = self.pipeline.decision_function(rows)
-        return scores, scores < 0
+        return score_rows(self.pipeline, rows)
 
     def model_save(self):
         """

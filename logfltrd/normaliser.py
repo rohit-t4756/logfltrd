@@ -3,13 +3,9 @@ import os
 import sys
 import struct
 import argparse
-from logfltrd import log_pb2
-from google.protobuf.message import DecodeError
-
-# Output directory
-DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data")
-# Max size of one log; anything larger means the size bytes are corrupt
-MAX_RECORD_SIZE = 1024 * 1024
+from logfltrd.paths import DATA_DIR
+# MAX_RECORD_SIZE is re-exported for callers that import it from here
+from logfltrd.utilities.reader import MAX_RECORD_SIZE, Reader
 
 # | Initialisation
 
@@ -61,7 +57,7 @@ def process_stream(input_stream, output_stream, live, verbose):
     """
     description: Read stdin input; Break bytes into msgs based on size bytes; Normalise payload; Re-serialise to bytes
     calls:
-        ParseFromString() - Decompile bytes back into logs
+        Reader.read_stream() - Break bytes into logs based on size bytes
         normalise_message() - Normalise payload/ log message field
         SerializeToString() - Recompile normalised log back to bytes
     args:
@@ -73,50 +69,15 @@ def process_stream(input_stream, output_stream, live, verbose):
     """
 
     # Optimisation: resolve lookups once, outside the loop
-    read_input = input_stream.read
     write_output = output_stream.write
     length_prefix = struct.Struct('>I')
+    reader = Reader()
 
     print("Normaliser started.", file=sys.stderr)
     processed = 0
-    skipped = 0
 
-    while True:
-        # Read next log size
-        size_bytes = read_input(4)
-        # End of stream: no size bytes means the generator has stopped sending data
-        if not size_bytes:
-            break
-
-        # Precaution: Partial size bytes means the stream was cut off mid-record
-        if len(size_bytes) < 4:
-            print(f"Truncated length prefix ({len(size_bytes)} of 4 bytes) at end of stream; \ndiscarding it.", file=sys.stderr)
-            break
-
-        # Safely unpack size
-        payload_size = length_prefix.unpack(size_bytes)[0]
-        # Precaution: An implausible size means the framing is corrupt; stop instead of reading an arbitrary amount
-        if payload_size > MAX_RECORD_SIZE:
-            print(f"Corrupt length prefix ({payload_size} bytes exceeds {MAX_RECORD_SIZE}); \nstopping.", file=sys.stderr)
-            break
-
-        # Read payload
-        payload_bytes = read_input(payload_size)
-        # Precaution: Fewer bytes than the size promised means the stream was cut off mid-record
-        if len(payload_bytes) < payload_size:
-            print(f"Truncated record ({len(payload_bytes)} of {payload_size} bytes) at end of stream;\ndiscarding it.", file=sys.stderr)
-            break
-
-        # Extract Log using LogEntry message struct
-        log_entry = log_pb2.LogEntry()
-        try:
-            log_entry.ParseFromString(payload_bytes)
-        except DecodeError:
-            # Reason: Framing is intact, so skip only this record and continue with the next
-            skipped += 1
-            print("Undecodable record; skipping it.", file=sys.stderr)
-            continue
-
+    # Reader handles the framing: size bytes, truncation, corrupt sizes and undecodable records
+    for log_entry in reader.read_stream(input_stream, "stdin"):
         # Format for reference:
         # log_entry = {
         #     "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -151,7 +112,7 @@ def process_stream(input_stream, output_stream, live, verbose):
         processed += 1
 
     output_stream.flush()
-    print(f"Normaliser stopped after {processed} records ({skipped} skipped).", file=sys.stderr)
+    print(f"Normaliser stopped after {processed} records ({reader.skipped} skipped).", file=sys.stderr)
 
 if __name__ == "__main__":
     """
