@@ -4,7 +4,7 @@ from pathlib import Path
 
 from google.protobuf.message import DecodeError
 
-from logfltrd import log_pb2
+from logfltrd.proto_schemas import log_pb2
 
 # | Config
 # Max size of one log; anything larger means the size bytes are corrupt

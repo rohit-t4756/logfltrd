@@ -1,7 +1,7 @@
 import numpy as np
 from sklearn.metrics import classification_report, confusion_matrix, precision_recall_fscore_support
 
-from logfltrd import log_pb2
+from logfltrd.proto_schemas import log_pb2
 from logfltrd.features import build_pipeline, entries_to_rows, score_rows
 from logfltrd.log_generator import ANOMALY_TEMPLATES
 from logfltrd.normaliser import normalise_message

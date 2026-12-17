@@ -3,7 +3,7 @@ import time
 import random
 import uuid
 import struct
-from logfltrd import log_pb2
+from logfltrd.proto_schemas import log_pb2
 import argparse
 import os
 
