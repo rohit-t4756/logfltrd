@@ -1,11 +1,11 @@
 import re
 import os
 import sys
-import struct
 import argparse
 from logfltrd.paths import DATA_DIR
 # MAX_RECORD_SIZE is re-exported for callers that import it from here
 from logfltrd.utilities.reader import MAX_RECORD_SIZE, Reader
+from logfltrd.utilities.writer import Writer
 
 # | Initialisation
 
@@ -68,9 +68,10 @@ def process_stream(input_stream, output_stream, live, verbose):
     out: None
     """
 
+    # Live mode: Writer flushes each log so the next stage can ingest it immediately
+    writer = Writer(output_stream, live=live)
     # Optimisation: resolve lookups once, outside the loop
-    write_output = output_stream.write
-    length_prefix = struct.Struct('>I')
+    write_record = writer.write
     reader = Reader()
 
     print("Normaliser started.", file=sys.stderr)
@@ -102,16 +103,11 @@ def process_stream(input_stream, output_stream, live, verbose):
             print(f"original msg: {original_msg}", file=sys.stderr)
             print(f"normalised msg: {normalised_msg}", file=sys.stderr)
 
-        # Recompile into Bytes; prepend the 4 size bytes
-        forward_bytes = log_entry.SerializeToString()
-        write_output(length_prefix.pack(len(forward_bytes)) + forward_bytes)
-
-        # Live mode: flush each log so the next stage can ingest it immediately
-        if live:
-            output_stream.flush()
+        # Recompile into Bytes; Writer prepends the 4 size bytes
+        write_record(log_entry.SerializeToString())
         processed += 1
 
-    output_stream.flush()
+    writer.flush()
     print(f"Normaliser stopped after {processed} records ({reader.skipped} skipped).", file=sys.stderr)
 
 if __name__ == "__main__":

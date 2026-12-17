@@ -2,8 +2,8 @@ import sys
 import time
 import random
 import uuid
-import struct
 from logfltrd.proto_schemas import log_pb2
+from logfltrd.utilities.writer import Writer
 import argparse
 import os
 
@@ -154,24 +154,22 @@ if __name__ == "__main__":
         output_stream = sys.stdout.buffer
 
     # | | | Log Generation
+    # Live mode: Writer flushes each log so the next stage sees it immediately
+    writer = Writer(output_stream, live=THROTTLE_ENABLED)
     # Optimisation: resolve lookups once, outside the loop
-    write_output = output_stream.write
-    pack_length_prefix = struct.Struct('>I').pack
+    write_record = writer.write
     throttle_delay_seconds = 1.0 / LOGS_PER_SECOND
 
     print("Generating logs...", file=sys.stderr, flush=True)
     try:
         for _ in range(MAX_LOGS):
-            serialised_log = generate_log()
+            # Writer prepends the 4 size bytes
+            write_record(generate_log())
 
-            # Pack length of the log into a 4-byte integer ('>I' is big-endian unsigned int) and prepend it
-            write_output(pack_length_prefix(len(serialised_log)) + serialised_log)
-
-            # Live mode: flush each log, then sleep to throttle to LOGS_PER_SECOND
+            # Live mode: sleep to throttle to LOGS_PER_SECOND
             if THROTTLE_ENABLED:
-                output_stream.flush()
                 time.sleep(throttle_delay_seconds)
-        output_stream.flush()
+        writer.flush()
     except KeyboardInterrupt:
         # Reason: Shutdown using keyboard
         print("\nGenerator shut down.", file=sys.stderr)

@@ -23,19 +23,19 @@ _sym_db = _symbol_database.Default()
 
 
 from google.protobuf import timestamp_pb2 as google_dot_protobuf_dot_timestamp__pb2
+from logfltrd.proto_schemas import log_level_pb2 as logfltrd_dot_proto__schemas_dot_log__level__pb2
 
+from logfltrd.proto_schemas.log_level_pb2 import *
 
-DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n logfltrd/proto_schemas/log.proto\x12\x08logfltrd\x1a\x1fgoogle/protobuf/timestamp.proto\"\x97\x02\n\x08LogEntry\x12-\n\ttimestamp\x18\x01 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\x12\x0f\n\x07service\x18\x02 \x01(\t\x12!\n\x05level\x18\x03 \x01(\x0e\x32\x12.logfltrd.LogLevel\x12\x10\n\x08trace_id\x18\x04 \x01(\t\x12\x18\n\x10original_message\x18\x05 \x01(\t\x12\x1a\n\x12normalised_message\x18\x06 \x01(\t\x12\x30\n\x08metadata\x18\x07 \x01(\x0b\x32\x1e.logfltrd.LogEntry.MetadataMsg\x1a.\n\x0bMetadataMsg\x12\n\n\x02ip\x18\x01 \x01(\t\x12\x13\n\x0bretry_count\x18\x02 \x01(\x05*\x8c\x01\n\x08LogLevel\x12\x19\n\x15LOG_LEVEL_UNSPECIFIED\x10\x00\x12\x13\n\x0fLOG_LEVEL_DEBUG\x10\x01\x12\x12\n\x0eLOG_LEVEL_INFO\x10\x02\x12\x12\n\x0eLOG_LEVEL_WARN\x10\x03\x12\x13\n\x0fLOG_LEVEL_ERROR\x10\x04\x12\x13\n\x0fLOG_LEVEL_FATAL\x10\x05\x62\x06proto3')
+DESCRIPTOR = _descriptor_pool.Default().AddSerializedFile(b'\n logfltrd/proto_schemas/log.proto\x12\x08logfltrd\x1a\x1fgoogle/protobuf/timestamp.proto\x1a&logfltrd/proto_schemas/log_level.proto\"\x97\x02\n\x08LogEntry\x12-\n\ttimestamp\x18\x01 \x01(\x0b\x32\x1a.google.protobuf.Timestamp\x12\x0f\n\x07service\x18\x02 \x01(\t\x12!\n\x05level\x18\x03 \x01(\x0e\x32\x12.logfltrd.LogLevel\x12\x10\n\x08trace_id\x18\x04 \x01(\t\x12\x18\n\x10original_message\x18\x05 \x01(\t\x12\x1a\n\x12normalised_message\x18\x06 \x01(\t\x12\x30\n\x08metadata\x18\x07 \x01(\x0b\x32\x1e.logfltrd.LogEntry.MetadataMsg\x1a.\n\x0bMetadataMsg\x12\n\n\x02ip\x18\x01 \x01(\t\x12\x13\n\x0bretry_count\x18\x02 \x01(\x05P\x01\x62\x06proto3')
 
 _globals = globals()
 _builder.BuildMessageAndEnumDescriptors(DESCRIPTOR, _globals)
 _builder.BuildTopDescriptorsAndMessages(DESCRIPTOR, 'logfltrd.proto_schemas.log_pb2', _globals)
 if not _descriptor._USE_C_DESCRIPTORS:
   DESCRIPTOR._loaded_options = None
-  _globals['_LOGLEVEL']._serialized_start=362
-  _globals['_LOGLEVEL']._serialized_end=502
-  _globals['_LOGENTRY']._serialized_start=80
-  _globals['_LOGENTRY']._serialized_end=359
-  _globals['_LOGENTRY_METADATAMSG']._serialized_start=313
-  _globals['_LOGENTRY_METADATAMSG']._serialized_end=359
+  _globals['_LOGENTRY']._serialized_start=120
+  _globals['_LOGENTRY']._serialized_end=399
+  _globals['_LOGENTRY_METADATAMSG']._serialized_start=353
+  _globals['_LOGENTRY_METADATAMSG']._serialized_end=399
 # @@protoc_insertion_point(module_scope)

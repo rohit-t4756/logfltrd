@@ -15,14 +15,17 @@ MAX_RECORD_SIZE = 1024 * 1024
 
 class Reader:
     """
-    description: Reads length-prefixed LogEntry records from .bin dumps or from a live binary stream
+    description: Reads length-prefixed protobuf records (LogEntry by default) from .bin dumps or from a live binary stream
     calls: None
-    args: data_dir (folder holding the dumps; only needed for read())
+    args:
+        data_dir - folder holding the dumps; only needed for read()
+        message_type - protobuf message class to decode each record into, e.g. pre_request_pb2.RequestLog
     out: None
     """
 
-    def __init__(self, data_dir=None):
+    def __init__(self, data_dir=None, message_type=log_pb2.LogEntry):
         self.data_dir = Path(data_dir) if data_dir is not None else None
+        self.message_type = message_type
         self.length_prefix = struct.Struct('>I')
         # Undecodable records skipped by the last read_stream() call
         self.skipped = 0
@@ -32,7 +35,7 @@ class Reader:
         description: Yield every complete record in a dump; Stop at damage and keep the records before it
         calls: read_stream() - shared framing loop
         args: filename (str, inside data_dir)
-        out: generator of log_pb2.LogEntry
+        out: generator of message_type records
         """
         with open(self.data_dir / filename, 'rb') as dump:
             yield from self.read_stream(dump, filename)
@@ -44,12 +47,13 @@ class Reader:
         args:
             stream - binary stream object (pipe, file or BytesIO)
             source - label used in diagnostics, e.g. "stdin" or a dump's filename
-        out: generator of log_pb2.LogEntry
+        out: generator of message_type records
         """
 
         # Optimisation: resolve lookups once, outside the loop
         read_input = stream.read
         unpack_length_prefix = self.length_prefix.unpack
+        message_type = self.message_type
         self.skipped = 0
 
         while True:
@@ -77,8 +81,8 @@ class Reader:
                 print(f"{source}: truncated record ({len(payload_bytes)} of {payload_size} bytes) at end of stream; discarding it.", file=sys.stderr)
                 return
 
-            # Extract Log using LogEntry message struct
-            log_entry = log_pb2.LogEntry()
+            # Extract Log using the message struct (LogEntry by default)
+            log_entry = message_type()
             try:
                 log_entry.ParseFromString(payload_bytes)
             except DecodeError:
