@@ -8,9 +8,10 @@ import unittest
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from queue import Queue
 
-from logfltrd.http_handler import END_OF_STREAM, HttpShipper, batch_queue, pump, to_payload
+from logfltrd.http_handler import END_OF_STREAM, batch_queue, pump
 from logfltrd.paths import PROJECT_ROOT
 from logfltrd.proto_schemas import log_pb2, pre_request_pb2
+from logfltrd.utilities.http_shipper import HttpShipper
 from logfltrd.utilities.writer import Writer
 
 
@@ -80,7 +81,7 @@ class TestBatchQueue(unittest.TestCase):
 
 class TestPayload(unittest.TestCase):
     def test_fields_survive_as_json(self):
-        body = json.loads(to_payload([make_record(2)]))
+        body = json.loads(HttpShipper._to_payload([make_record(2)]))
         anomaly = body["anomalies"][0]
         self.assertEqual(anomaly["service"], "auth")
         self.assertEqual(anomaly["level"], "LOG_LEVEL_ERROR")
