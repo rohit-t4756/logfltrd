@@ -66,12 +66,12 @@ class HttpShipper:
         """
         description: Deliver one batch; Retry failures with backoff; Count the batch as sent or dropped
         calls:
-            to_payload() - build the JSON body
+            _to_payload() - build the JSON body
             post() - one HTTP attempt
         args: batch (list of pre_request_pb2.RequestLog)
         out: bool, True when the API accepted the batch
         """
-        body = to_payload(batch)
+        body = self._to_payload(batch)
         delay = self.backoff
         for attempt in range(self.retries + 1):
             try:
