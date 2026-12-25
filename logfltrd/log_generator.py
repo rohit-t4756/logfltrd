@@ -2,10 +2,12 @@ import sys
 import time
 import random
 import uuid
-from logfltrd.proto_schemas import log_pb2
-from logfltrd.utilities.writer import Writer
 import argparse
 import os
+
+from logfltrd.proto_schemas import log_pb2
+from confluent_kafka import Producer, Consumer, KafkaException
+from logfltrd.config import KAFKA_CONFIG, TOPIC
 
 # | Config
 LOGS_PER_SECOND = 20
@@ -124,6 +126,21 @@ def apply_cli_overrides(args):
     if args.no_throttle:
         THROTTLE_ENABLED = False
 
+# | | Producer
+def make_producer():
+    return Producer({**KAFKA_CONFIG, "acks": "all", "enable.idempotence": True})
+
+def producer_callback(err, msg):
+    if err:
+        print(f"FAILED {msg.key()} : {err}", file=sys.stderr)
+    else:
+        print(f"Sent {msg.key().decode()} -> partition {msg.partition()} at offset {msg.offset()}", file=sys.stderr)
+
+def produce(serialised_log_entry, producer):
+    producer.produce(TOPIC['log_generator'], key="LOG_GENERATING_SERVICE", value=serialised_log_entry, on_delivery=producer_callback)
+    producer.poll(0)
+    producer.flush()    # I don't know if this is necessary.
+
 if __name__ == "__main__":
     """
     description: Initialise argument parser and parse args; Update config vars based on parsed args; Generate MAX_LOGS number of logs.
@@ -140,43 +157,27 @@ if __name__ == "__main__":
     parser.add_argument('--count', type=int, help='Limits the number of logs to "count"')
     parser.add_argument('--no-throttle', action='store_true',
                         help='Emit logs as fast as possible instead of LOGS_PER_SECOND')
-    parser.add_argument('--output', metavar='FILENAME',
-                        help='Write logs to ./data/FILENAME instead of stdout')
 
     args = parser.parse_args()
+
     apply_cli_overrides(args)
 
-    # If arguments specify output destination then perform file_io
-    if args.output:
-        os.makedirs(DATA_DIR, exist_ok=True)
-        output_stream = open(os.path.join(DATA_DIR, args.output), 'wb')
-    else:
-        output_stream = sys.stdout.buffer
+    # | | | Initialise Producer
+    producer = make_producer()
 
     # | | | Log Generation
-    # Live mode: Writer flushes each log so the next stage sees it immediately
-    writer = Writer(output_stream, live=THROTTLE_ENABLED)
-    # Optimisation: resolve lookups once, outside the loop
-    write_record = writer.write
     throttle_delay_seconds = 1.0 / LOGS_PER_SECOND
 
     print("Generating logs...", file=sys.stderr, flush=True)
     try:
         for _ in range(MAX_LOGS):
-            # Writer prepends the 4 size bytes
-            write_record(generate_log())
+            produce(generate_log())
 
             # Live mode: sleep to throttle to LOGS_PER_SECOND
             if THROTTLE_ENABLED:
                 time.sleep(throttle_delay_seconds)
-        writer.flush()
     except KeyboardInterrupt:
         # Reason: Shutdown using keyboard
         print("\nGenerator shut down.", file=sys.stderr)
-    except BrokenPipeError:
-        # Reason: Next stage exited; point stdout to devnull so shutdown doesn't raise again
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        print("Downstream closed the pipe. Generator shut down.", file=sys.stderr)
     finally:
-        if args.output:
-            output_stream.close()
+        pass
