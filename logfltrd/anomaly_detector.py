@@ -1,13 +1,16 @@
 import os
 import sys
+import signal
 from itertools import batched
+
+from google.protobuf.message import DecodeError
 
 from logfltrd.proto_schemas import log_pb2, pre_request_pb2
 from logfltrd.features import DEFAULT_THRESHOLD, entries_to_rows, score_rows
 from logfltrd.paths import MODEL_DIR
 from logfltrd.utilities.model_persistence import ModelPersistence
-from logfltrd.utilities.reader import Reader
-from logfltrd.utilities.writer import Writer
+from logfltrd.utilities.producer import Producer
+from logfltrd.utilities.consumer import Consumer
 
 # | Config
 MODEL_FILE = "logfltrd_model.joblib"
@@ -62,6 +65,23 @@ def process_stream(entries, model, threshold=DEFAULT_THRESHOLD, batch_size=1):
         yield entry, score, model_flag or default_accept
 
 
+def decode_log_entry(log_bytes):
+    """
+    description: Decode one normalised log from a Kafka message value
+    calls: ParseFromString() - decode bytes into a LogEntry
+    args: log_bytes (bytes, one Kafka message value)
+    out: log_pb2.LogEntry, or None if the record can't be decoded
+    """
+    entry = log_pb2.LogEntry()
+    try:
+        entry.ParseFromString(log_bytes)
+    except DecodeError:
+        # Reason: One bad record; skip it and keep going
+        print("Undecodable record; skipping it.", file=sys.stderr)
+        return None
+    return entry
+
+
 def to_request_log(entry, score):
     """
     description: Build the RequestLog sent downstream to the HTTP receiver from a flagged LogEntry and its score
@@ -86,14 +106,15 @@ def to_request_log(entry, score):
 
 if __name__ == '__main__':
     """
-    description: Load the model and its cut-off; Score every log from stdin; Forward model-flagged and default-accept logs; Report counts on stop
+    description: Load the model and its cut-off; Score every normalised log from Kafka; Forward model-flagged and default-accept logs; Report counts on stop
     calls:
         ModelPersistence.load() - read the fitted pipeline
         ModelPersistence.load_metadata() - read the sidecar for the cut-off
-        Reader.read_stream() - break stdin into logs
+        Consumer.consume() - yield normalised logs; commit each after it is handled
+        decode_log_entry() - decode one log
         score_stream() - score each log; keep model flag and default-accept apart for the summary
         to_request_log() - package a flagged log with its score
-        Writer.write() - frame each RequestLog onto stdout for the HTTP receiver
+        Producer.produce() - send each RequestLog to the anomalous topic for the HTTP receiver
     args: None
     out: None
     """
@@ -107,33 +128,36 @@ if __name__ == '__main__':
         print(f"No model at {MODEL_DIR / MODEL_FILE}; run train_model.py first.", file=sys.stderr)
         sys.exit(1)
     threshold = persistence.load_metadata(MODEL_FILE).get("threshold", DEFAULT_THRESHOLD)
-    reader = Reader()
-    # Live mode: flagged logs are rare and urgent, so flush each one to the next stage
-    writer = Writer(sys.stdout.buffer, live=True)
+    p = Producer()
+    c = Consumer(os.getenv("DETECTOR_GROUP", "detector_group"))
+    # Graceful shutdown: finish and commit the current record, then exit
+    signal.signal(signal.SIGINT, c.stop)
+    signal.signal(signal.SIGTERM, c.stop)
 
     # | | | Operation
     print(f"Anomaly detector started (threshold {threshold}).", file=sys.stderr)
     seen = 0
     flagged = 0
+    skipped = 0
     # Default-accepted logs the model alone would have let go
     default_accepted = 0
     try:
-        for entry, score, model_flag, default_accept in score_stream(reader.read_stream(sys.stdin.buffer, "stdin"), model, threshold):
-            seen += 1
-            if model_flag or default_accept:
-                # Anomaly: hand entry and score to the HTTP shipper 
-                flagged += 1
-                if not model_flag:
-                    default_accepted += 1
-                writer.write(to_request_log(entry, score).SerializeToString())
-            # Routine log: let it go
-        writer.flush()
-    except KeyboardInterrupt:
-        # Reason: Shutdown using keyboard
-        print("\nAnomaly detector shut down.", file=sys.stderr)
-    except BrokenPipeError:
-        # Reason: Next stage exited
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        print("Downstream closed the pipe. Anomaly detector shut down.", file=sys.stderr)
+        for msg in c.consume(['log_normalizer']):
+            entry = decode_log_entry(msg.value())
+            if entry is None:
+                skipped += 1
+                continue
+            for entry, score, model_flag, default_accept in score_stream([entry], model, threshold):
+                seen += 1
+                if model_flag or default_accept:
+                    # Anomaly: hand entry and score to the HTTP shipper 
+                    flagged += 1
+                    if not model_flag:
+                        default_accepted += 1
+                    # Pass the incoming key through so a key chosen upstream keeps its partitioning
+                    p.produce(to_request_log(entry, score).SerializeToString(), 'log_anomaly_detector', key=msg.key())
+                # Routine log: let it go
     finally:
-        print(f"Anomaly detector stopped after {seen} records ({flagged} flagged, {default_accepted} by default-accept, {reader.skipped} skipped).", file=sys.stderr)
+        c.close()
+        p.close()
+        print(f"Anomaly detector stopped after {seen} records ({flagged} flagged, {default_accepted} by default-accept, {skipped} skipped).", file=sys.stderr)

@@ -1,18 +1,15 @@
 import io
 import json
-import subprocess
 import sys
 import threading
 import time
 import unittest
+from contextlib import redirect_stderr
 from http.server import BaseHTTPRequestHandler, HTTPServer
-from queue import Queue
 
-from logfltrd.http_handler import END_OF_STREAM, batch_queue, pump
-from logfltrd.paths import PROJECT_ROOT
+from logfltrd.http_handler import batch_messages, decode_request_log
 from logfltrd.proto_schemas import log_pb2, pre_request_pb2
 from logfltrd.utilities.http_shipper import HttpShipper
-from logfltrd.utilities.writer import Writer
 
 
 def make_record(i):
@@ -52,31 +49,66 @@ class FakeApi:
         self.server.server_close()
 
 
-def fill_queue(records):
-    queue = Queue()
-    pump(iter(records), queue)
-    return queue
+class FakeMessage:
+    def __init__(self, value):
+        self._value = value
+
+    def value(self):
+        return self._value
 
 
-class TestBatchQueue(unittest.TestCase):
+class FakeConsumer:
+    """Stands in for Consumer: hands out queued messages, then stops once drained (unless stop_when_drained is False)."""
+
+    def __init__(self, values=(), stop_when_drained=True):
+        self.messages = [FakeMessage(v) for v in values]
+        self.stop_when_drained = stop_when_drained
+        self.running = True
+
+    def poll(self, timeout):
+        if self.messages:
+            return self.messages.pop(0)
+        if self.stop_when_drained:
+            self.running = False
+        else:
+            time.sleep(timeout)
+        return None
+
+
+class TestBatchMessages(unittest.TestCase):
     def test_full_batches_then_remainder(self):
-        records = [make_record(i) for i in range(7)]
-        batches = list(batch_queue(fill_queue(records), batch_size=3, max_wait=10))
+        values = [make_record(i).SerializeToString() for i in range(7)]
+        batches = list(batch_messages(FakeConsumer(values), batch_size=3, max_wait=10))
         self.assertEqual([len(b) for b in batches], [3, 3, 1])
-        self.assertEqual([r for b in batches for r in b], records)
+        self.assertEqual([m.value() for b in batches for m in b], values)
 
     def test_empty_stream_yields_nothing(self):
-        self.assertEqual(list(batch_queue(fill_queue([]), batch_size=3)), [])
+        self.assertEqual(list(batch_messages(FakeConsumer(), batch_size=3)), [])
 
     def test_partial_batch_released_after_max_wait(self):
-        queue = Queue()
-        queue.put(make_record(0))
-        batches = batch_queue(queue, batch_size=100, max_wait=0.05)
+        consumer = FakeConsumer([b"x"], stop_when_drained=False)
+        batches = batch_messages(consumer, batch_size=100, max_wait=0.05)
         start = time.monotonic()
         self.assertEqual(len(next(batches)), 1)
         self.assertLess(time.monotonic() - start, 1.0)
-        queue.put(END_OF_STREAM)
+        consumer.running = False
         self.assertEqual(list(batches), [])
+
+    def test_stop_hands_over_open_batch(self):
+        consumer = FakeConsumer([b"a", b"b"])
+        batches = list(batch_messages(consumer, batch_size=100, max_wait=10))
+        self.assertEqual([[m.value() for m in b] for b in batches], [[b"a", b"b"]])
+
+
+class TestDecodeRequestLog(unittest.TestCase):
+    def test_decodes_a_serialised_record(self):
+        record = make_record(3)
+        self.assertEqual(decode_request_log(record.SerializeToString()), record)
+
+    def test_undecodable_record_returns_none(self):
+        # 0xFF bytes form an invalid protobuf tag
+        with redirect_stderr(io.StringIO()):
+            self.assertIsNone(decode_request_log(b"\xff" * 8))
 
 
 class TestPayload(unittest.TestCase):
@@ -133,34 +165,6 @@ class TestHttpShipper(unittest.TestCase):
         shipper = HttpShipper("http://127.0.0.1:9/anomalies", timeout=0.5, retries=1, backoff=0.01)
         self.assertFalse(shipper.send([make_record(0)]))
         self.assertEqual(shipper.dropped, 1)
-
-
-class TestCli(unittest.TestCase):
-    def framed(self, records):
-        buffer = io.BytesIO()
-        writer = Writer(buffer)
-        for record in records:
-            writer.write(record.SerializeToString())
-        return buffer.getvalue()
-
-    def test_pipe_posts_every_record(self):
-        api = FakeApi()
-        self.addCleanup(api.close)
-        records = [make_record(i) for i in range(5)]
-        result = subprocess.run([sys.executable, "-m", "logfltrd.http_handler", "--url", api.url, "--batch-size", "2"],
-                                input=self.framed(records), capture_output=True, cwd=PROJECT_ROOT, timeout=30)
-        self.assertEqual(result.returncode, 0, result.stderr.decode())
-        self.assertEqual([len(b["anomalies"]) for b in api.bodies], [2, 2, 1])
-        self.assertIn(b"5 sent, 0 dropped", result.stderr)
-
-    def test_dry_run_prints_batches(self):
-        result = subprocess.run([sys.executable, "-m", "logfltrd.http_handler", "--dry-run", "--batch-size", "10"],
-                                input=self.framed([make_record(0), make_record(1)]), capture_output=True,
-                                cwd=PROJECT_ROOT, timeout=30)
-        self.assertEqual(result.returncode, 0, result.stderr.decode())
-        lines = result.stdout.decode().splitlines()
-        self.assertEqual(len(lines), 1)
-        self.assertEqual(len(json.loads(lines[0])["anomalies"]), 2)
 
 
 if __name__ == '__main__':

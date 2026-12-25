@@ -2,14 +2,12 @@ import io
 import subprocess
 import sys
 import unittest
+from contextlib import redirect_stderr
 
 from logfltrd.proto_schemas import log_pb2, pre_request_pb2
-from logfltrd.anomaly_detector import MODEL_FILE, is_default_accept, process_stream, to_request_log
-from logfltrd.features import DEFAULT_THRESHOLD, build_pipeline, entries_to_rows
-from logfltrd.paths import MODEL_DIR, PROJECT_ROOT
-from logfltrd.utilities.model_persistence import ModelPersistence
-from logfltrd.utilities.reader import Reader
-from logfltrd.utilities.writer import Writer
+from logfltrd.anomaly_detector import decode_log_entry, is_default_accept, process_stream, to_request_log
+from logfltrd.features import build_pipeline, entries_to_rows
+from logfltrd.paths import PROJECT_ROOT
 from tests.test_model import SEED, generate_entries
 
 # These tests check the wiring only. Detection quality is a model problem (see CLAUDE.md, Model status).
@@ -102,49 +100,24 @@ class TestToRequestLog(unittest.TestCase):
         # anomaly_score is a 32-bit float, so compare approximately
         self.assertAlmostEqual(to_request_log(self.entry, -0.1234).anomaly_score, -0.1234, places=6)
 
-    def test_survives_framing_round_trip(self):
+    def test_survives_kafka_round_trip(self):
+        # Kafka carries the raw SerializeToString() bytes, with no length prefix
         request_log = to_request_log(self.entry, -0.25)
-        stream = io.BytesIO()
-        Writer(stream).write(request_log.SerializeToString())
-        stream.seek(0)
-        self.assertEqual(list(Reader(message_type=pre_request_pb2.RequestLog).read_stream(stream)), [request_log])
+        self.assertEqual(pre_request_pb2.RequestLog.FromString(request_log.SerializeToString()), request_log)
 
 
-class TestForwarding(unittest.TestCase):
-    """The real stdin -> stdout loop, run as a subprocess against the saved model."""
+class TestDecodeLogEntry(unittest.TestCase):
+    def test_decodes_a_serialised_entry(self):
+        entry = log_pb2.LogEntry(service="auth_service", level=log_pb2.LOG_LEVEL_FATAL, normalised_message="User [NUM]")
+        self.assertEqual(decode_log_entry(entry.SerializeToString()), entry)
 
-    @classmethod
-    def setUpClass(cls):
-        if not (MODEL_DIR / MODEL_FILE).exists():
-            raise unittest.SkipTest(f"no saved model at {MODEL_DIR / MODEL_FILE}; run train_model.py")
-        persistence = ModelPersistence(MODEL_DIR)
-        cls.model = persistence.load(MODEL_FILE)
-        cls.threshold = persistence.load_metadata(MODEL_FILE).get("threshold", DEFAULT_THRESHOLD)
+    def test_undecodable_record_returns_none(self):
+        # 0xFF bytes form an invalid protobuf tag
+        with redirect_stderr(io.StringIO()):
+            self.assertIsNone(decode_log_entry(b"\xff" * 8))
 
-    def run_detector(self, entries):
-        stdin = io.BytesIO()
-        writer = Writer(stdin)
-        for entry in entries:
-            writer.write(entry.SerializeToString())
-        result = subprocess.run([sys.executable, "-m", "logfltrd.anomaly_detector"], cwd=PROJECT_ROOT,
-                                input=stdin.getvalue(), capture_output=True)
-        self.assertEqual(result.returncode, 0, result.stderr.decode())
-        reader = Reader(message_type=pre_request_pb2.RequestLog)
-        forwarded = list(reader.read_stream(io.BytesIO(result.stdout), "detector stdout"))
-        self.assertEqual(reader.skipped, 0)
-        return forwarded
-
-    def test_forwards_exactly_the_flagged_entries_in_order(self):
-        entries = generate_entries(200, anomaly_rate=0.3, seed=SEED + 20)
-        # Expected verdict built by hand: model flag (score below threshold) or FATAL default-accept
-        scored = process_stream(entries, self.model, threshold=-float("inf"))
-        expected = [to_request_log(entry, score) for entry, score, _ in scored
-                    if score < self.threshold or entry.level >= log_pb2.LOG_LEVEL_FATAL]
-        self.assertTrue(any(entry.level >= log_pb2.LOG_LEVEL_FATAL for entry in entries), "no FATAL entry to test the rule")
-        self.assertEqual(self.run_detector(entries), expected)
-
-    def test_empty_stdin_forwards_nothing(self):
-        self.assertEqual(self.run_detector([]), [])
+    def test_empty_record_is_a_default_entry(self):
+        self.assertEqual(decode_log_entry(b""), log_pb2.LogEntry())
 
 
 class TestImport(unittest.TestCase):

@@ -6,11 +6,11 @@ import signal
 # MAX_RECORD_SIZE is re-exported for callers that import it from here
 from logfltrd.utilities.reader import MAX_RECORD_SIZE
 from logfltrd.proto_schemas import log_pb2
-from logfltrd.config import KAFKA_CONFIG, TOPIC
 
 from google.protobuf.message import DecodeError
 
-from confluent_kafka import Producer, Consumer, KafkaError, KafkaException
+from logfltrd.utilities.producer import Producer
+from logfltrd.utilities.consumer import Consumer
 
 # | Initialisation
 
@@ -58,95 +58,59 @@ def normalise_message(message):
 
     return msg
 
-def process(log_BYTES, protobuf_type = log_pb2.LogEntry):
-    log_entry = protobuf_type()
+def process_log_entry(log_bytes):
+    """
+    description: Decode one raw log; Normalise its message; Re-serialise to bytes
+    calls:
+        ParseFromString() - decode bytes into a LogEntry
+        normalise_message() - Normalise payload/ log message field
+        SerializeToString() - Recompile normalised log back to bytes
+    args: log_bytes (bytes, one Kafka message value)
+    out: bytes, or None if the record can't be decoded
+    """
+    log_entry = log_pb2.LogEntry()
     try:
-        log_entry.ParseFromString(log_BYTES)
+        log_entry.ParseFromString(log_bytes)
     except DecodeError:
-        print(f"Undecodable record; skipping it.", file=sys.stderr)
-        return
-    
+        # Reason: One bad record; skip it and keep going
+        print("Undecodable record; skipping it.", file=sys.stderr)
+        return None
+
     # Normalise the log message
     log_entry.normalised_message = normalise_message(log_entry.original_message)
 
     return log_entry.SerializeToString()
-    
-# | | Producer
-def make_producer():
-    return Producer({**KAFKA_CONFIG, "acks": "all", "enable.idempotence": True})
-
-def producer_callback(err, msg):
-    if err:
-        print(f"FAILED {msg.key()} : {err}", file=sys.stderr)
-    else:
-        print(f"Sent {msg.key().decode()} -> partition {msg.partition()} at offset {msg.offset()}", file=sys.stderr)
-
-def produce(serialised_normalised_log_entry_BYTES, producer):
-    producer.produce(TOPIC['log_normalizer'], key="LOG_NORMALIZER", value=serialised_normalised_log_entry_BYTES, on_delivery=producer_callback)
-    producer.poll(0)
-    producer.flush()    # I don't know if this is necessary.
-
-# | | Consumer
-def make_consumer():
-    return Consumer({
-        **KAFKA_CONFIG,
-        "group.id" : os.getenv("NORMALISER_GROUP", "normaliser_group"),
-        "auto.offset.reset" : "earliest",
-        "enable.auto.commit" : False,
-    })
-
-def consume(consumer : Consumer):
-    consumer.subscribe([TOPIC['log_generator']])
-
-    running = True
-
-    def stop(*_):
-        nonlocal running
-        running = False
-
-    signal.signal(signal.SIGINT, stop)
-    signal.signal(signal.SIGTERM, stop)
-
-    while running:
-        msg = consumer.poll(0.5)
-
-        # Check validity of the message
-        if msg is None:
-            continue
-        if msg.error():
-            raise KafkaException(msg.error())
-        
-        yield msg
-
-        consumer.commit(message=msg, asynchronous=False)
 
 
 if __name__ == "__main__":
     """
-    description: Initialise argument parser and parse args; Process input stream
+    description: Consume raw logs; Normalise each one; Produce it to the normalised topic; Commit its offset once delivered
     calls:
-        process_stream() - read input bytes; process and normalise the log; 
+        Consumer.consume() - yield raw logs; commit each after it is handled
+        process_log_entry() - decode, normalise and re-serialise one log
+        Producer.produce() - send the normalised log and wait for its delivery
     args: None
     out: None
     """
 
     # | | | Initialise producer and consumer
-    producer = make_producer()
-    consumer = make_consumer()
+    p = Producer()
+    c = Consumer(os.getenv("NORMALISER_GROUP", "normaliser_group"))
+    # Graceful shutdown: finish and commit the current record, then exit
+    signal.signal(signal.SIGINT, c.stop)
+    signal.signal(signal.SIGTERM, c.stop)
 
     # | | | Operation
+    print("Normaliser started.", file=sys.stderr)
+    processed = 0
     try:
-        for msg in consume(consumer):
-            try:
-                serialised_normalised_log_entry_BYTES = process(msg.value())
-                if (serialised_normalised_log_entry_BYTES):
-                    produce(serialised_normalised_log_entry_BYTES, producer)
-            except KafkaException as e:
-                # Reason: Only an oversized record is safe to skip; anything else must stop the loop so its offset is never committed
-                if e.args[0].code() == KafkaError.MSG_SIZE_TOO_LARGE:
-                    print(f"Record of {len(serialised_normalised_log_entry_BYTES)} bytes exceeds the broker's size limit; skipping it.", file=sys.stderr)
-                else:
-                    raise
+        for msg in c.consume(['log_generator']):
+            serialised_normalised_log_entry = process_log_entry(msg.value())
+            if serialised_normalised_log_entry is not None:
+                # Pass the incoming key through so a key chosen upstream keeps its partitioning
+                p.produce(serialised_normalised_log_entry, 'log_normalizer', key=msg.key())
+            processed += 1
     finally:
-        consumer.close()
-        producer.close()
+        c.close()
+        p.close()
+        print(f"Normaliser stopped after {processed} records.", file=sys.stderr)

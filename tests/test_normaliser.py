@@ -1,10 +1,9 @@
 import io
-import struct
 import unittest
 from contextlib import redirect_stderr
 
 from logfltrd.proto_schemas import log_pb2
-from logfltrd.normaliser import MAX_RECORD_SIZE, normalise_message, process_stream
+from logfltrd.normaliser import normalise_message, process_log_entry
 
 
 class TestNormaliseMessage(unittest.TestCase):
@@ -68,59 +67,38 @@ class TestLogLevelOrdering(unittest.TestCase):
         self.assertEqual(levels, sorted(levels))
 
 
-def frame(payload):
-    return struct.pack('>I', len(payload)) + payload
-
-
-def make_record(message):
-    entry = log_pb2.LogEntry()
-    entry.original_message = message
-    return frame(entry.SerializeToString())
-
-
-def read_records(data):
-    records, offset = [], 0
-    while offset < len(data):
-        (size,) = struct.unpack('>I', data[offset:offset + 4])
-        entry = log_pb2.LogEntry()
-        entry.ParseFromString(data[offset + 4:offset + 4 + size])
-        records.append(entry)
-        offset += 4 + size
-    return records
-
-
-class TestProcessStreamPartialInput(unittest.TestCase):
-    def run_stream(self, data):
-        output = io.BytesIO()
+class TestProcessLogEntry(unittest.TestCase):
+    def process(self, raw):
         with redirect_stderr(io.StringIO()):
-            process_stream(io.BytesIO(data), output, live=False, verbose=False)
-        return read_records(output.getvalue())
+            return process_log_entry(raw)
 
-    def test_complete_stream(self):
-        records = self.run_stream(make_record("User 1") + make_record("User 2"))
-        self.assertEqual([r.normalised_message for r in records], ["User [NUM]", "User [NUM]"])
+    def test_fills_normalised_message(self):
+        entry = log_pb2.LogEntry()
+        entry.original_message = "User 4821 logged in successfully from 192.168.1.42"
+        out = log_pb2.LogEntry.FromString(self.process(entry.SerializeToString()))
+        self.assertEqual(out.normalised_message, "User [NUM] logged in successfully from [ip]")
 
-    def test_empty_stream(self):
-        self.assertEqual(self.run_stream(b""), [])
+    def test_keeps_other_fields(self):
+        entry = log_pb2.LogEntry()
+        entry.service = "auth_service"
+        entry.level = log_pb2.LOG_LEVEL_ERROR
+        entry.trace_id = "trace-1"
+        entry.original_message = "Token refreshed for user 1234"
+        entry.metadata.retry_count = 2
+        out = log_pb2.LogEntry.FromString(self.process(entry.SerializeToString()))
+        self.assertEqual(out.service, "auth_service")
+        self.assertEqual(out.level, log_pb2.LOG_LEVEL_ERROR)
+        self.assertEqual(out.trace_id, "trace-1")
+        self.assertEqual(out.original_message, "Token refreshed for user 1234")
+        self.assertEqual(out.metadata.retry_count, 2)
 
-    def test_truncated_length_prefix_keeps_earlier_records(self):
-        records = self.run_stream(make_record("User 1") + b"\x00\x00")
-        self.assertEqual(len(records), 1)
+    def test_undecodable_record_returns_none(self):
+        # 0xFF bytes form an invalid protobuf tag
+        self.assertIsNone(self.process(b"\xff" * 8))
 
-    def test_truncated_payload_keeps_earlier_records(self):
-        cut = make_record("User 2")[:-3]
-        records = self.run_stream(make_record("User 1") + cut)
-        self.assertEqual(len(records), 1)
-
-    def test_oversized_length_prefix_stops(self):
-        corrupt = struct.pack('>I', MAX_RECORD_SIZE + 1) + b"garbage"
-        records = self.run_stream(make_record("User 1") + corrupt + make_record("User 3"))
-        self.assertEqual(len(records), 1)
-
-    def test_undecodable_record_is_skipped(self):
-        # 0xFF bytes form an invalid protobuf tag, but the frame length is valid
-        records = self.run_stream(make_record("User 1") + frame(b"\xff" * 8) + make_record("User 3"))
-        self.assertEqual(len(records), 2)
+    def test_empty_record_is_not_skipped(self):
+        # An all-default LogEntry serialises to b"", which is falsy but still a valid record
+        self.assertEqual(self.process(b""), b"")
 
 
 if __name__ == "__main__":

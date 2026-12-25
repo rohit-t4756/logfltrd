@@ -1,74 +1,70 @@
 import argparse
 import os
 import sys
-import threading
+import signal
 import time
-from queue import Empty, Queue
+
+from google.protobuf.message import DecodeError
 
 from logfltrd.proto_schemas import pre_request_pb2
-from logfltrd.utilities.reader import Reader
+from logfltrd.utilities.consumer import Consumer
 from logfltrd.utilities.http_shipper import HttpShipper, DEFAULT_URL, DEFAULT_TIMEOUT, DEFAULT_RETRIES
 
 # | Config
 DEFAULT_BATCH_SIZE = 50         # Records per POST
 DEFAULT_MAX_WAIT = 2.0          # Seconds a partial batch may wait before it is sent anyway
-QUEUE_SIZE = 10_000             # Records buffered between the stdin reader and the sender
-END_OF_STREAM = object()        # Sentinel the reader thread puts on the queue when stdin closes
+POLL_TIMEOUT = 0.5              # Seconds per poll while no batch is open, so a stop request is noticed quickly
 
 
 # | Batching
 
-def pump(records, queue):
+def decode_request_log(record_bytes):
     """
-    description: Move records from an iterator onto the queue; Mark the end with END_OF_STREAM; Runs in its own thread so a slow POST never stalls stdin
-    calls: None
-    args:
-        records - iterable of pre_request_pb2.RequestLog
-        queue - Queue shared with batch_queue()
-    out: None
+    description: Decode one flagged log from a Kafka message value
+    calls: ParseFromString() - decode bytes into a RequestLog
+    args: record_bytes (bytes, one Kafka message value)
+    out: pre_request_pb2.RequestLog, or None if the record can't be decoded
     """
+    record = pre_request_pb2.RequestLog()
     try:
-        for record in records:
-            queue.put(record)
-    finally:
-        queue.put(END_OF_STREAM)
+        record.ParseFromString(record_bytes)
+    except DecodeError:
+        # Reason: One bad record; skip it and keep going
+        print("Undecodable record; skipping it.", file=sys.stderr)
+        return None
+    return record
 
 
-def batch_queue(queue, batch_size=DEFAULT_BATCH_SIZE, max_wait=DEFAULT_MAX_WAIT):
+def batch_messages(consumer, batch_size=DEFAULT_BATCH_SIZE, max_wait=DEFAULT_MAX_WAIT):
     """
-    description: Group queued records into batches; A batch closes when it has hit batch_size or the queue.get() waits timeout seconds
-    calls: None
+    description: Group polled messages into batches; A batch closes when it has hit batch_size or its oldest message has waited max_wait seconds; The caller commits after handling each batch
+    calls: Consumer.poll() - fetch the next message
     args:
-        queue - Queue filled by pump()
-        batch_size - int, most records per batch
+        consumer - subscribed Consumer; stops when consumer.running turns False
+        batch_size - int, most messages per batch
         max_wait - float, seconds before a partial batch is released
-    out: generator of lists of pre_request_pb2.RequestLog
+    out: generator of lists of confluent_kafka.Message
     """
     batch = []
     deadline = None
-    while True:
-        # Empty batch: Nothing is waiting, so we can wait until next record arrives; If batch exists then it holds the maximum time we can wait for the next record i.e. entire max_wait
-        timeout = None if deadline is None else max(0.0, deadline - time.monotonic())
-        try:
-            record = queue.get(timeout=timeout)
-        except Empty:
-            # Reason: Oldest record hit max_wait; release the partial batch
+    while consumer.running:
+        # Empty batch: poll briefly so a stop request is noticed; Open batch: never wait past its deadline
+        timeout = POLL_TIMEOUT if deadline is None else max(0.0, min(POLL_TIMEOUT, deadline - time.monotonic()))
+        msg = consumer.poll(timeout)
+
+        if msg is not None:
+            if not batch:
+                # First message of a batch: start its max_wait clock
+                deadline = time.monotonic() + max_wait
+            batch.append(msg)
+
+        if batch and (len(batch) >= batch_size or time.monotonic() >= deadline):
             yield batch
             batch, deadline = [], None
-            continue
 
-        if record is END_OF_STREAM:
-            if batch:
-                yield batch
-            return
-
-        if not batch:
-            # If queue popped a record: set a deadline to just pump out the current batch
-            deadline = time.monotonic() + max_wait
-        batch.append(record)
-        if len(batch) >= batch_size:
-            yield batch
-            batch, deadline = [], None
+    # Stop requested: hand over the partial batch so it is sent and committed before exit
+    if batch:
+        yield batch
 
 
 # | Sending
@@ -96,7 +92,7 @@ def parse_args(argv=None):
     args: argv (list of str or None for sys.argv)
     out: argparse.Namespace
     """
-    parser = argparse.ArgumentParser(description="Batch flagged RequestLog records from stdin and POST them to the ingestion API.")
+    parser = argparse.ArgumentParser(description="Batch flagged RequestLog records from Kafka and POST them to the ingestion API.")
     parser.add_argument("--url", default=DEFAULT_URL, help=f"ingestion endpoint (default {DEFAULT_URL})")
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE, help="records per POST")
     parser.add_argument("--max-wait", type=float, default=DEFAULT_MAX_WAIT, help="seconds before a partial batch is sent")
@@ -112,13 +108,13 @@ def parse_args(argv=None):
 
 if __name__ == '__main__':
     """
-    description: Read RequestLog records from stdin; Batch them by count or wait time; POST each batch to the API; Report counts on stop
+    description: Consume flagged RequestLog records from Kafka; Batch them by count or wait time; POST each batch to the API; Commit once it is handled; Report counts on stop
     calls:
         parse_args() - CLI options
-        Reader.read_stream() - break stdin into RequestLog records
-        pump() - reader thread feeding the queue
-        batch_queue() - group records into batches
+        batch_messages() - group polled messages into batches
+        decode_request_log() - decode each message in a batch
         HttpShipper.send() - deliver each batch with retries
+        Consumer.commit() - store the batch's offsets once it is handled
     args: None
     out: None
     """
@@ -127,31 +123,30 @@ if __name__ == '__main__':
     args = parse_args()
     shipper_class = DryRunShipper if args.dry_run else HttpShipper
     shipper = shipper_class(args.url, timeout=args.timeout, retries=args.retries)
-    reader = Reader(message_type=pre_request_pb2.RequestLog)
-    queue = Queue(maxsize=QUEUE_SIZE)
-    # Daemon: on Ctrl+C the main thread exits without waiting on a blocked stdin read
-    reader_thread = threading.Thread(target=pump, args=(reader.read_stream(sys.stdin.buffer, "stdin"), queue), daemon=True)
+    c = Consumer(os.getenv("SHIPPER_GROUP", "shipper_group"))
+    # Graceful shutdown: send and commit the open batch, then exit
+    signal.signal(signal.SIGINT, c.stop)
+    signal.signal(signal.SIGTERM, c.stop)
+    c.subscribe(['log_anomaly_detector'])
 
     # | | | Operation
     target = "stdout (dry run)" if args.dry_run else args.url
     print(f"HTTP shipper started (target {target}, batch {args.batch_size}, max wait {args.max_wait}s).", file=sys.stderr)
-    reader_thread.start()
     batches = 0
+    skipped = 0
     try:
-        for batch in batch_queue(queue, args.batch_size, args.max_wait):
-            shipper.send(batch)
-            batches += 1
-    except KeyboardInterrupt:
-        # Reason: Shutdown using keyboard; records still queued are lost
-        print("\nHTTP shipper shut down.", file=sys.stderr)
+        for batch in batch_messages(c, args.batch_size, args.max_wait):
+            records = [record for record in (decode_request_log(msg.value()) for msg in batch) if record is not None]
+            skipped += len(batch) - len(records)
+            if records:
+                shipper.send(records)
+                batches += 1
+            # Commit only once the batch is handled (sent, or dropped after every retry), so a crash before this replays it
+            c.commit()
     except BrokenPipeError:
         # Reason: Dry-run output closed by the next process
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         print("Downstream closed the pipe. HTTP shipper shut down.", file=sys.stderr)
     finally:
-        print(f"HTTP shipper stopped after {batches} batches ({shipper.sent} sent, {shipper.dropped} dropped, {reader.skipped} skipped).", file=sys.stderr)
-
-    # Precaution: An early stop leaves the reader thread blocked on stdin, and interpreter shutdown would abort on its lock; exit without that shutdown
-    if reader_thread.is_alive():
-        sys.stderr.flush()
-        os._exit(0)
+        c.close()
+        print(f"HTTP shipper stopped after {batches} batches ({shipper.sent} sent, {shipper.dropped} dropped, {skipped} skipped).", file=sys.stderr)

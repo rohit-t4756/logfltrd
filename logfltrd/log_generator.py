@@ -6,8 +6,7 @@ import argparse
 import os
 
 from logfltrd.proto_schemas import log_pb2
-from confluent_kafka import Producer, Consumer, KafkaException
-from logfltrd.config import KAFKA_CONFIG, TOPIC
+from logfltrd.utilities.producer import Producer
 
 # | Config
 LOGS_PER_SECOND = 20
@@ -126,27 +125,13 @@ def apply_cli_overrides(args):
     if args.no_throttle:
         THROTTLE_ENABLED = False
 
-# | | Producer
-def make_producer():
-    return Producer({**KAFKA_CONFIG, "acks": "all", "enable.idempotence": True})
-
-def producer_callback(err, msg):
-    if err:
-        print(f"FAILED {msg.key()} : {err}", file=sys.stderr)
-    else:
-        print(f"Sent {msg.key().decode()} -> partition {msg.partition()} at offset {msg.offset()}", file=sys.stderr)
-
-def produce(serialised_log_entry, producer):
-    producer.produce(TOPIC['log_generator'], key="LOG_GENERATING_SERVICE", value=serialised_log_entry, on_delivery=producer_callback)
-    producer.poll(0)
-    producer.flush()    # I don't know if this is necessary.
-
 if __name__ == "__main__":
     """
     description: Initialise argument parser and parse args; Update config vars based on parsed args; Generate MAX_LOGS number of logs.
     calls: 
         apply_cli_overrides() - update config vars based on CLI arguments
         generate_log() - generate a log
+        Producer.produce() - send the log to the raw topic
     args: CLI arguments
     out: None
     """
@@ -163,7 +148,7 @@ if __name__ == "__main__":
     apply_cli_overrides(args)
 
     # | | | Initialise Producer
-    producer = make_producer()
+    producer = Producer()
 
     # | | | Log Generation
     throttle_delay_seconds = 1.0 / LOGS_PER_SECOND
@@ -171,7 +156,8 @@ if __name__ == "__main__":
     print("Generating logs...", file=sys.stderr, flush=True)
     try:
         for _ in range(MAX_LOGS):
-            produce(generate_log())
+            # No key: Kafka spreads the logs across partitions
+            producer.produce(generate_log(), 'log_generator')
 
             # Live mode: sleep to throttle to LOGS_PER_SECOND
             if THROTTLE_ENABLED:
@@ -180,4 +166,4 @@ if __name__ == "__main__":
         # Reason: Shutdown using keyboard
         print("\nGenerator shut down.", file=sys.stderr)
     finally:
-        pass
+        producer.close()
