@@ -1,11 +1,16 @@
 import re
 import os
 import sys
-import argparse
-from logfltrd.paths import DATA_DIR
+import signal
+
 # MAX_RECORD_SIZE is re-exported for callers that import it from here
-from logfltrd.utilities.reader import MAX_RECORD_SIZE, Reader
-from logfltrd.utilities.writer import Writer
+from logfltrd.utilities.reader import MAX_RECORD_SIZE
+from logfltrd.proto_schemas import log_pb2
+from logfltrd.config import KAFKA_CONFIG, TOPIC
+
+from google.protobuf.message import DecodeError
+
+from confluent_kafka import Producer, Consumer, KafkaError, KafkaException
 
 # | Initialisation
 
@@ -53,112 +58,95 @@ def normalise_message(message):
 
     return msg
 
-def process_stream(input_stream, output_stream, live, verbose):
-    """
-    description: Read stdin input; Break bytes into msgs based on size bytes; Normalise payload; Re-serialise to bytes
-    calls:
-        Reader.read_stream() - Break bytes into logs based on size bytes
-        normalise_message() - Normalise payload/ log message field
-        SerializeToString() - Recompile normalised log back to bytes
-    args:
-        input_stream - stream object
-        output_stream - stream object
-        live - flag to modify output
-        verbose - flag to modify output
-    out: None
-    """
+def process(log_BYTES, protobuf_type = log_pb2.LogEntry):
+    log_entry = protobuf_type()
+    try:
+        log_entry.ParseFromString(log_BYTES)
+    except DecodeError:
+        print(f"Undecodable record; skipping it.", file=sys.stderr)
+        return
+    
+    # Normalise the log message
+    log_entry.normalised_message = normalise_message(log_entry.original_message)
 
-    # Live mode: Writer flushes each log so the next stage can ingest it immediately
-    writer = Writer(output_stream, live=live)
-    # Optimisation: resolve lookups once, outside the loop
-    write_record = writer.write
-    reader = Reader()
+    return log_entry.SerializeToString()
+    
+# | | Producer
+def make_producer():
+    return Producer({**KAFKA_CONFIG, "acks": "all", "enable.idempotence": True})
 
-    print("Normaliser started.", file=sys.stderr)
-    processed = 0
+def producer_callback(err, msg):
+    if err:
+        print(f"FAILED {msg.key()} : {err}", file=sys.stderr)
+    else:
+        print(f"Sent {msg.key().decode()} -> partition {msg.partition()} at offset {msg.offset()}", file=sys.stderr)
 
-    # Reader handles the framing: size bytes, truncation, corrupt sizes and undecodable records
-    for log_entry in reader.read_stream(input_stream, "stdin"):
-        # Format for reference:
-        # log_entry = {
-        #     "timestamp": datetime.now(timezone.utc).isoformat(),
-        #     "service": service,
-        #     "level": level,
-        #     "trace_id": trace_id,
-        #     "original_message": message,
-        #     "normalised_message": normalised_message,
-        #     "metadata": {
-        #         "ip": dynamic_vars["ip"],
-        #         "retry_count": random.randint(0, 3) if level in ["WARN", "ERROR"] else 0
-        #     }
-        # }
+def produce(serialised_normalised_log_entry_BYTES, producer):
+    producer.produce(TOPIC['log_normalizer'], key="LOG_NORMALIZER", value=serialised_normalised_log_entry_BYTES, on_delivery=producer_callback)
+    producer.poll(0)
+    producer.flush()    # I don't know if this is necessary.
 
-        # Extract > Normalise > Insert message
-        original_msg = log_entry.original_message
-        normalised_msg = normalise_message(original_msg)
-        log_entry.normalised_message = normalised_msg
+# | | Consumer
+def make_consumer():
+    return Consumer({
+        **KAFKA_CONFIG,
+        "group.id" : os.getenv("NORMALISER_GROUP", "normaliser_group"),
+        "auto.offset.reset" : "earliest",
+        "enable.auto.commit" : False,
+    })
 
-        # Print debugs to stderr so they don't interfere with the binary pipe
-        if verbose:
-            print(f"original msg: {original_msg}", file=sys.stderr)
-            print(f"normalised msg: {normalised_msg}", file=sys.stderr)
+def consume(consumer : Consumer):
+    consumer.subscribe([TOPIC['log_generator']])
 
-        # Recompile into Bytes; Writer prepends the 4 size bytes
-        write_record(log_entry.SerializeToString())
-        processed += 1
+    running = True
 
-    writer.flush()
-    print(f"Normaliser stopped after {processed} records ({reader.skipped} skipped).", file=sys.stderr)
+    def stop(*_):
+        nonlocal running
+        running = False
+
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+
+    while running:
+        msg = consumer.poll(0.5)
+
+        # Check validity of the message
+        if msg is None:
+            continue
+        if msg.error():
+            raise KafkaException(msg.error())
+        
+        yield msg
+
+        consumer.commit(message=msg, asynchronous=False)
+
 
 if __name__ == "__main__":
     """
     description: Initialise argument parser and parse args; Process input stream
     calls:
         process_stream() - read input bytes; process and normalise the log; 
-    args: CLI arguments
+    args: None
     out: None
     """
 
-    # | | | Initialise Argument parser and parse arguments
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--output', metavar='FILENAME',
-                        help='Write records to ./data/FILENAME instead of stdout')
-    parser.add_argument('--quiet', action='store_true',
-                        help='Suppress the per-record original/normalised messages on stderr')
-    args = parser.parse_args()
-
-    if args.output:
-        os.makedirs(DATA_DIR, exist_ok=True)
-        final_path = os.path.join(DATA_DIR, args.output)
-        # Write to .partial first; rename on completion so a crash never leaves a half-written file
-        partial_path = final_path + ".partial"
-        output_stream = open(partial_path, 'wb')
-    else:
-        output_stream = sys.stdout.buffer
+    # | | | Initialise producer and consumer
+    producer = make_producer()
+    consumer = make_consumer()
 
     # | | | Operation
-
-    completed = False
     try:
-        # Writing to file is a batch job, so no per-log flushing
-        process_stream(sys.stdin.buffer, output_stream, live=not args.output, verbose=not args.quiet)
-        completed = True
-    except KeyboardInterrupt:
-        # Reason: Shutdown using keyboard; logs written so far are complete, so keep the capture
-        completed = True
-        print("\nNormaliser shut down.", file=sys.stderr)
-    except BrokenPipeError:
-        # Reason: Next stage exited; point stdout to devnull so shutdown doesn't raise again
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
-        print("Downstream closed the pipe. Normaliser shut down.", file=sys.stderr)
+        for msg in consume(consumer):
+            try:
+                serialised_normalised_log_entry_BYTES = process(msg.value())
+                if (serialised_normalised_log_entry_BYTES):
+                    produce(serialised_normalised_log_entry_BYTES, producer)
+            except KafkaException as e:
+                # Reason: Only an oversized record is safe to skip; anything else must stop the loop so its offset is never committed
+                if e.args[0].code() == KafkaError.MSG_SIZE_TOO_LARGE:
+                    print(f"Record of {len(serialised_normalised_log_entry_BYTES)} bytes exceeds the broker's size limit; skipping it.", file=sys.stderr)
+                else:
+                    raise
     finally:
-        if args.output:
-            if completed:
-                # Force data onto disk before renaming
-                output_stream.flush()
-                os.fsync(output_stream.fileno())
-                output_stream.close()
-                os.replace(partial_path, final_path)
-            else:
-                output_stream.close()
-                print(f"Capture did not complete; partial output left at {partial_path}.", file=sys.stderr)
+        consumer.close()
+        producer.close()
