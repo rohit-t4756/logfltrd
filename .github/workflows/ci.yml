@@ -22,4 +22,4 @@ jobs:
           pip install -r requirements.txt
       - name: Test with pytest
         run: |
-          python -m unittest -v tests.test_normaliser tests.test_writer tests.test_detector tests.test_http_handler
+          python -m unittest -v tests.test_normaliser tests.test_reader tests.test_writer tests.test_kafka tests.test_detector tests.test_http_handler
