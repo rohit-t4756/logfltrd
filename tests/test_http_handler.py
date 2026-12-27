@@ -149,41 +149,52 @@ class TestHttpShipper(unittest.TestCase):
     def tearDown(self):
         sys.stderr = self.stderr
 
-    def run_send(self, statuses, retries=2):
+    def run_send(self, statuses, **kwargs):
         api = FakeApi(statuses)
         self.addCleanup(api.close)
-        shipper = HttpShipper(api.url, timeout=2, retries=retries, backoff=0.01)
-        ok = shipper.send([make_record(0), make_record(1)])
-        return ok, shipper, api
+        shipper = HttpShipper(api.url, timeout=2, backoff=0.01)
+        handled = shipper.send([make_record(0), make_record(1)], **kwargs)
+        return handled, shipper, api
 
     def test_success(self):
-        ok, shipper, api = self.run_send([])
-        self.assertTrue(ok)
+        handled, shipper, api = self.run_send([])
+        self.assertTrue(handled)
         self.assertEqual((shipper.sent, shipper.dropped), (2, 0))
         self.assertEqual(len(api.bodies[0]["anomalies"]), 2)
 
-    def test_retries_server_errors_then_succeeds(self):
-        ok, shipper, api = self.run_send([503, 500])
-        self.assertTrue(ok)
-        self.assertEqual(len(api.bodies), 3)
-        self.assertEqual(shipper.sent, 2)
+    def test_retries_until_delivered(self):
+        # Server errors, a rate limit and a wrong URL are not the batch's fault, so none of them may lose it
+        statuses = [503, 500, 429, 404, 401, 500]
+        handled, shipper, api = self.run_send(statuses)
+        self.assertTrue(handled)
+        self.assertEqual(len(api.bodies), len(statuses) + 1)
+        self.assertEqual((shipper.sent, shipper.dropped), (2, 0))
 
-    def test_drops_after_all_retries_fail(self):
-        ok, shipper, api = self.run_send([500, 500, 500])
-        self.assertFalse(ok)
-        self.assertEqual(len(api.bodies), 3)
-        self.assertEqual((shipper.sent, shipper.dropped), (0, 2))
+    def test_invalid_batch_is_dropped_without_retry(self):
+        for status in (400, 413, 422):
+            with self.subTest(status=status):
+                handled, shipper, api = self.run_send([status])
+                self.assertTrue(handled)
+                self.assertEqual(len(api.bodies), 1)
+                self.assertEqual((shipper.sent, shipper.dropped), (0, 2))
 
-    def test_client_error_is_not_retried(self):
-        ok, shipper, api = self.run_send([422])
-        self.assertFalse(ok)
+    def test_stop_while_retrying_leaves_the_batch_unhandled(self):
+        handled, shipper, api = self.run_send([503, 503], wait=lambda seconds: False)
+        self.assertFalse(handled)
         self.assertEqual(len(api.bodies), 1)
-        self.assertEqual(shipper.dropped, 2)
+        self.assertEqual((shipper.sent, shipper.dropped), (0, 0))
 
-    def test_unreachable_api_drops_batch(self):
-        shipper = HttpShipper("http://127.0.0.1:9/anomalies", timeout=0.5, retries=1, backoff=0.01)
-        self.assertFalse(shipper.send([make_record(0)]))
-        self.assertEqual(shipper.dropped, 1)
+    def test_unreachable_destination_backs_off_up_to_the_limit(self):
+        waits = []
+
+        def wait(seconds):
+            waits.append(seconds)
+            return len(waits) < 5
+
+        shipper = HttpShipper("http://127.0.0.1:9/anomalies", timeout=0.5, backoff=1, max_backoff=4)
+        self.assertFalse(shipper.send([make_record(0)], wait))
+        self.assertEqual(waits, [1, 2, 4, 4, 4])
+        self.assertEqual(shipper.dropped, 0)
 
 
 if __name__ == '__main__':

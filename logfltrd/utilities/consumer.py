@@ -1,6 +1,7 @@
 import sys
+import time
 from typing import Iterator
-from confluent_kafka import Consumer as KafkaConsumer, KafkaError, KafkaException, Message
+from confluent_kafka import Consumer as KafkaConsumer, KafkaError, KafkaException, Message, TopicPartition
 from logfltrd.config import KAFKA_CONFIG, TOPIC
 
 
@@ -62,14 +63,41 @@ class Consumer:
             raise KafkaException(msg.error())
         return msg
 
-    def commit(self):
+    def commit(self, messages: list[Message]):
         """
-        description: Commit everything polled so far; For callers that handle records in batches
+        description: Commit exactly these records; For callers that handle records in batches
         calls: KafkaConsumer.commit()
-        args: None
+        args: messages - every record of the handled batch
         out: None
         """
-        self.consumer.commit(asynchronous=False)
+        # Next offset to read per partition, i.e. one past the last handled record
+        offsets = {}
+        for msg in messages:
+            partition = (msg.topic(), msg.partition())
+            offsets[partition] = max(offsets.get(partition, 0), msg.offset() + 1)
+        self.consumer.commit(offsets=[TopicPartition(*partition, offset) for partition, offset in offsets.items()],
+                             asynchronous=False)
+
+    def wait(self, seconds: float) -> bool:
+        """
+        description: Wait without fetching new records, for a caller that can't deliver the batch in hand yet; Keeps polling, because Kafka removes a consumer that stops polling for 5 minutes
+        calls:
+            KafkaConsumer.pause() / resume() - stop and restart fetching
+            poll() - stay in the group
+            KafkaConsumer.seek() - put back a record that arrived anyway
+        args: seconds - float, how long to wait; cut short by stop()
+        out: bool, False if stop() was called
+        """
+        deadline = time.monotonic() + seconds
+        while self.running and (remaining := deadline - time.monotonic()) > 0:
+            # Paused on every pass, since a rebalance can hand over new partitions while waiting
+            self.consumer.pause(self.consumer.assignment())
+            msg = self.poll(min(0.5, remaining))
+            if msg is not None:
+                # Precaution: Fetched from a partition assigned during this poll; rewind so it is read again later
+                self.consumer.seek(TopicPartition(msg.topic(), msg.partition(), msg.offset()))
+        self.consumer.resume(self.consumer.assignment())
+        return self.running
 
     def consume(self, topic_keys: list[str]) -> Iterator[Message]:
         """
