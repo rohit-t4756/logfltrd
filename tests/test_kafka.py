@@ -42,9 +42,20 @@ class FakeKafkaProducer:
 
 
 class FakeMessage:
-    def __init__(self, value=b"", error=None):
+    def __init__(self, value=b"", error=None, partition=0, offset=0):
         self._value = value
         self._error = error
+        self._partition = partition
+        self._offset = offset
+
+    def topic(self):
+        return TOPIC['log_anomaly_detector']
+
+    def partition(self):
+        return self._partition
+
+    def offset(self):
+        return self._offset
 
     def value(self):
         return self._value
@@ -58,6 +69,20 @@ class FakeKafkaConsumer:
         self.messages = []
         self.commits = []
         self.subscribed = None
+        self.paused = False
+        self.seeks = []
+
+    def assignment(self):
+        return ["partition"]
+
+    def pause(self, partitions):
+        self.paused = True
+
+    def resume(self, partitions):
+        self.paused = False
+
+    def seek(self, partition):
+        self.seeks.append((partition.partition, partition.offset))
 
     def subscribe(self, topics):
         self.subscribed = topics
@@ -65,9 +90,9 @@ class FakeKafkaConsumer:
     def poll(self, timeout):
         return self.messages.pop(0) if self.messages else None
 
-    def commit(self, message=None, asynchronous=True):
-        # A commit without a message stores every polled offset
-        self.commits.append(message.value() if message is not None else "all")
+    def commit(self, message=None, offsets=None, asynchronous=True):
+        # Per-record commits store the value; batch commits store {partition: next offset}
+        self.commits.append(message.value() if message is not None else {o.partition: o.offset for o in offsets})
 
     def close(self):
         pass
@@ -165,12 +190,24 @@ class TestConsumer(unittest.TestCase):
 
     def test_batch_commit_does_not_commit_per_record(self):
         # Batch callers poll() and commit() themselves; nothing is committed until they ask
-        consumer = self.make([FakeMessage(b"a"), FakeMessage(b"b")])
+        consumer = self.make([FakeMessage(b"a", offset=4), FakeMessage(b"b", offset=5), FakeMessage(b"c", partition=1, offset=9)])
         consumer.subscribe(['log_anomaly_detector'])
-        self.assertEqual([consumer.poll().value(), consumer.poll().value()], [b"a", b"b"])
+        batch = [consumer.poll() for _ in range(3)]
+        self.assertEqual([msg.value() for msg in batch], [b"a", b"b", b"c"])
         self.assertEqual(consumer.consumer.commits, [])
-        consumer.commit()
-        self.assertEqual(consumer.consumer.commits, ["all"])
+        consumer.commit(batch)
+        self.assertEqual(consumer.consumer.commits, [{0: 6, 1: 10}])
+
+    def test_wait_puts_back_records_and_resumes(self):
+        consumer = self.make([FakeMessage(b"a", partition=2, offset=7)])
+        self.assertTrue(consumer.wait(0.01))
+        self.assertEqual(consumer.consumer.seeks, [(2, 7)])
+        self.assertFalse(consumer.consumer.paused)
+
+    def test_wait_ends_early_when_stopped(self):
+        consumer = self.make([])
+        consumer.stop()
+        self.assertFalse(consumer.wait(60))
 
     def test_other_errors_raise(self):
         consumer = self.make([FakeMessage(error=KafkaError(KafkaError._TRANSPORT))])

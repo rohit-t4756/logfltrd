@@ -9,7 +9,7 @@ from google.protobuf.message import DecodeError
 from logfltrd.config import DESTINATIONS
 from logfltrd.proto_schemas import pre_request_pb2
 from logfltrd.utilities.consumer import Consumer
-from logfltrd.utilities.http_shipper import HttpShipper, DEFAULT_TIMEOUT, DEFAULT_RETRIES
+from logfltrd.utilities.http_shipper import HttpShipper, DEFAULT_TIMEOUT
 
 # | Config
 DEFAULT_DEST = "log_service"    # Key into config.DESTINATIONS
@@ -100,7 +100,6 @@ def parse_args(argv=None):
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE, help="records per POST")
     parser.add_argument("--max-wait", type=float, default=DEFAULT_MAX_WAIT, help="seconds before a partial batch is sent")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="seconds per HTTP request")
-    parser.add_argument("--retries", type=int, default=DEFAULT_RETRIES, help="extra attempts after a failed POST")
     parser.add_argument("--dry-run", action="store_true", help="print each JSON batch to stdout instead of POSTing")
     args = parser.parse_args(argv)
     # Precaution: A zero or negative batch size would never fill and a negative wait would spin
@@ -118,7 +117,8 @@ if __name__ == '__main__':
         parse_args() - CLI options
         batch_messages() - group polled messages into batches
         decode_request_log() - decode each message in a batch
-        HttpShipper.send() - deliver each batch with retries
+        HttpShipper.send() - deliver each batch, retrying until it is handled
+        Consumer.wait() - pause between retries without leaving the group
         Consumer.commit() - store the batch's offsets once it is handled
     args: None
     out: None
@@ -127,9 +127,9 @@ if __name__ == '__main__':
     # | | | Initialise
     args = parse_args()
     shipper_class = DryRunShipper if args.dry_run else HttpShipper
-    shipper = shipper_class(args.url, timeout=args.timeout, retries=args.retries)
+    shipper = shipper_class(args.url, timeout=args.timeout)
     c = Consumer(DESTINATIONS[args.dest]["group"])
-    # Graceful shutdown: send and commit the open batch, then exit
+    # Graceful shutdown: try to send and commit the open batch, then exit
     signal.signal(signal.SIGINT, c.stop)
     signal.signal(signal.SIGTERM, c.stop)
     c.subscribe(['log_anomaly_detector'])
@@ -144,10 +144,12 @@ if __name__ == '__main__':
             records = [record for record in (decode_request_log(msg.value()) for msg in batch) if record is not None]
             skipped += len(batch) - len(records)
             if records:
-                shipper.send(records)
+                if not shipper.send(records, c.wait):
+                    print(f"Stopped before {len(records)} records could be sent; Kafka keeps them for the next run.", file=sys.stderr)
+                    break
                 batches += 1
-            # Commit only once the batch is handled (sent, or dropped after every retry), so a crash before this replays it
-            c.commit()
+            # Commit only once the batch is handled (sent, or rejected as invalid), so a crash before this replays it
+            c.commit(batch)
     except BrokenPipeError:
         # Reason: Dry-run output closed by the next process
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
