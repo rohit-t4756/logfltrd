@@ -3,3 +3,4 @@ __pycache__/
 docs/
 data/
 models/
+.env
