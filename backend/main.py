@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI, Request
 
 from backend.utilities.db_persistence import DBPersistence
+from backend.schemas.anomaly_batch_schema import AnomalyBatch
 
 # This turns the function into something FastAPI can enter and exit that way;
 @asynccontextmanager
@@ -29,13 +30,14 @@ async def root():
 
 
 @backend.post("/anomalies")
-def persist_and_forward(payload: dict, request: Request):
-    '''
-    Store in db and send to shipper to forward to a fake log handler service.
-    Delegate both to workers using DMQs?
-    
-    '''
-    batch = payload['anomalies']
+def persist_anomalies(payload: AnomalyBatch, request: Request):
+    """
+    description: Save one batch of anomalies; Bad input gets a 422 before this runs
+    calls: DBPersistence.save_batch() - insert the batch in one transaction
+    args: payload (AnomalyBatch), request (Request, gives access to app.state.db)
+    out: dict, number of rows saved
+    """
+    batch = [anomaly.model_dump() for anomaly in payload.anomalies]
     request.app.state.db.save_batch(batch)
     return {"saved": len(batch)}
 
