@@ -6,11 +6,13 @@ import time
 
 from google.protobuf.message import DecodeError
 
+from logfltrd.config import DESTINATIONS
 from logfltrd.proto_schemas import pre_request_pb2
 from logfltrd.utilities.consumer import Consumer
-from logfltrd.utilities.http_shipper import HttpShipper, DEFAULT_URL, DEFAULT_TIMEOUT, DEFAULT_RETRIES
+from logfltrd.utilities.http_shipper import HttpShipper, DEFAULT_TIMEOUT, DEFAULT_RETRIES
 
 # | Config
+DEFAULT_DEST = "log_service"    # Key into config.DESTINATIONS
 DEFAULT_BATCH_SIZE = 50         # Records per POST
 DEFAULT_MAX_WAIT = 2.0          # Seconds a partial batch may wait before it is sent anyway
 POLL_TIMEOUT = 0.5              # Seconds per poll while no batch is open, so a stop request is noticed quickly
@@ -87,13 +89,14 @@ class DryRunShipper(HttpShipper):
 
 def parse_args(argv=None):
     """
-    description: Read the shipper options from the command line
+    description: Read the shipper options from the command line; Without --url, use the destination's own URL
     calls: None
     args: argv (list of str or None for sys.argv)
     out: argparse.Namespace
     """
-    parser = argparse.ArgumentParser(description="Batch flagged RequestLog records from Kafka and POST them to the ingestion API.")
-    parser.add_argument("--url", default=DEFAULT_URL, help=f"ingestion endpoint (default {DEFAULT_URL})")
+    parser = argparse.ArgumentParser(description="Batch flagged RequestLog records from Kafka and POST them to one destination.")
+    parser.add_argument("--dest", choices=DESTINATIONS, default=DEFAULT_DEST, help=f"where to send flagged logs; run one process per destination (default {DEFAULT_DEST})")
+    parser.add_argument("--url", default=None, help="override the destination's URL")
     parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE, help="records per POST")
     parser.add_argument("--max-wait", type=float, default=DEFAULT_MAX_WAIT, help="seconds before a partial batch is sent")
     parser.add_argument("--timeout", type=float, default=DEFAULT_TIMEOUT, help="seconds per HTTP request")
@@ -103,12 +106,14 @@ def parse_args(argv=None):
     # Precaution: A zero or negative batch size would never fill and a negative wait would spin
     if args.batch_size < 1 or args.max_wait < 0:
         parser.error("--batch-size must be at least 1 and --max-wait at least 0")
+    if args.url is None:
+        args.url = DESTINATIONS[args.dest]["url"]
     return args
 
 
 if __name__ == '__main__':
     """
-    description: Consume flagged RequestLog records from Kafka; Batch them by count or wait time; POST each batch to the API; Commit once it is handled; Report counts on stop
+    description: Consume flagged RequestLog records from Kafka; Batch them by count or wait time; POST each batch to the chosen destination; Commit once it is handled; Report counts on stop
     calls:
         parse_args() - CLI options
         batch_messages() - group polled messages into batches
@@ -123,7 +128,7 @@ if __name__ == '__main__':
     args = parse_args()
     shipper_class = DryRunShipper if args.dry_run else HttpShipper
     shipper = shipper_class(args.url, timeout=args.timeout, retries=args.retries)
-    c = Consumer(os.getenv("SHIPPER_GROUP", "shipper_group"))
+    c = Consumer(DESTINATIONS[args.dest]["group"])
     # Graceful shutdown: send and commit the open batch, then exit
     signal.signal(signal.SIGINT, c.stop)
     signal.signal(signal.SIGTERM, c.stop)
@@ -131,7 +136,7 @@ if __name__ == '__main__':
 
     # | | | Operation
     target = "stdout (dry run)" if args.dry_run else args.url
-    print(f"HTTP shipper started (target {target}, batch {args.batch_size}, max wait {args.max_wait}s).", file=sys.stderr)
+    print(f"HTTP shipper started (destination {args.dest}, target {target}, batch {args.batch_size}, max wait {args.max_wait}s).", file=sys.stderr)
     batches = 0
     skipped = 0
     try:

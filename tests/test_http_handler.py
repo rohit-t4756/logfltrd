@@ -7,7 +7,8 @@ import unittest
 from contextlib import redirect_stderr
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from logfltrd.http_handler import batch_messages, decode_request_log
+from logfltrd.config import DESTINATIONS
+from logfltrd.http_handler import batch_messages, decode_request_log, parse_args
 from logfltrd.proto_schemas import log_pb2, pre_request_pb2
 from logfltrd.utilities.http_shipper import HttpShipper
 
@@ -47,6 +48,24 @@ class FakeApi:
     def close(self):
         self.server.shutdown()
         self.server.server_close()
+
+
+class TestDestinations(unittest.TestCase):
+    def test_each_destination_has_its_own_group(self):
+        # A shared group would split the records between destinations instead of giving each one all of them
+        groups = [dest["group"] for dest in DESTINATIONS.values()]
+        self.assertEqual(len(groups), len(set(groups)))
+
+    def test_dest_picks_its_url(self):
+        for name, dest in DESTINATIONS.items():
+            self.assertEqual(parse_args(["--dest", name]).url, dest["url"])
+
+    def test_url_overrides_the_destination(self):
+        self.assertEqual(parse_args(["--dest", "storage", "--url", "http://x/y"]).url, "http://x/y")
+
+    def test_unknown_destination_is_rejected(self):
+        with redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            parse_args(["--dest", "nope"])
 
 
 class FakeMessage:
