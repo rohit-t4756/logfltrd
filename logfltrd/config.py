@@ -36,3 +36,6 @@ METRICS_PORTS = {
 }
 
 METRICS_HOST = os.getenv("METRICS_HOST", "127.0.0.1")
+
+# FATAL logs are always forwarded, even ones the model knows are routine; turn it off for systems that log routine events as FATAL
+ALWAYS_FORWARD_FATAL = os.getenv("ALWAYS_FORWARD_FATAL", "true").lower() != "false"
