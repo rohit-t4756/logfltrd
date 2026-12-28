@@ -11,6 +11,9 @@ from logfltrd.proto_schemas import pre_request_pb2
 from logfltrd.utilities.consumer import Consumer
 from logfltrd.utilities.http_shipper import HttpShipper, DEFAULT_TIMEOUT
 
+from prometheus_client import start_http_server
+from logfltrd.config import METRICS_PORTS
+
 # | Config
 DEFAULT_DEST = "log_service"    # Key into config.DESTINATIONS
 DEFAULT_BATCH_SIZE = 50         # Records per POST
@@ -134,6 +137,7 @@ if __name__ == '__main__':
     signal.signal(signal.SIGTERM, c.stop)
     c.subscribe(['log_anomaly_detector'])
 
+    start_http_server(METRICS_PORTS[args.dest], addr="127.0.0.1")
     # | | | Operation
     target = "stdout (dry run)" if args.dry_run else args.url
     print(f"HTTP shipper started (destination {args.dest}, target {target}, batch {args.batch_size}, max wait {args.max_wait}s).", file=sys.stderr)

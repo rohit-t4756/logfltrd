@@ -12,6 +12,13 @@ from google.protobuf.message import DecodeError
 from logfltrd.utilities.producer import Producer
 from logfltrd.utilities.consumer import Consumer
 
+from prometheus_client import Counter, start_http_server
+from logfltrd.config import METRICS_PORTS
+
+# | Config
+LOGS_SEEN = Counter("logfltrd_normaliser_logs_seen_total", "Logs seen by normaliser")
+LOGS_NORMALISED = Counter("logfltrd_normaliser_logs_forwarded_total", "Logs normalised by normaliser")
+
 # | Initialisation
 
 # | | Regex patterns
@@ -100,15 +107,18 @@ if __name__ == "__main__":
     signal.signal(signal.SIGINT, c.stop)
     signal.signal(signal.SIGTERM, c.stop)
 
+    start_http_server(METRICS_PORTS['normaliser'], addr="127.0.0.1")
     # | | | Operation
     print("Normaliser started.", file=sys.stderr)
     processed = 0
     try:
         for msg in c.consume(['log_generator']):
+            LOGS_SEEN.inc()
             serialised_normalised_log_entry = process_log_entry(msg.value())
             if serialised_normalised_log_entry is not None:
                 # Pass the incoming key through so a key chosen upstream keeps its partitioning
                 p.produce(serialised_normalised_log_entry, 'log_normalizer', key=msg.key())
+                LOGS_NORMALISED.inc()
             processed += 1
     finally:
         c.close()
