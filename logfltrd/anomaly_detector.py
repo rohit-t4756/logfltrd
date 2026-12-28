@@ -100,6 +100,7 @@ def to_request_log(entry, score):
         level=entry.level,
         trace_id=entry.trace_id,
         original_message=entry.original_message,
+        normalised_message=entry.normalised_message,
         anomaly_score=score,
     )
     request_log.timestamp.CopyFrom(entry.timestamp)

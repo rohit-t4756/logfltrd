@@ -93,6 +93,8 @@ class TestToRequestLog(unittest.TestCase):
         self.assertEqual(request_log.level, log_pb2.LOG_LEVEL_FATAL)
         self.assertEqual(request_log.trace_id, "abc-123")
         self.assertEqual(request_log.original_message, "Kernel panic at 0x7ffd")
+        self.assertEqual(request_log.normalised_message, self.entry.normalised_message)
+        self.assertNotEqual(request_log.normalised_message, "")
         self.assertEqual(request_log.metadata.ip, "10.0.0.7")
         self.assertEqual(request_log.metadata.retry_count, 3)
 

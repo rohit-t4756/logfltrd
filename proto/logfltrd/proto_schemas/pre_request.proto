@@ -17,4 +17,5 @@ message RequestLog {
     int32 retry_count = 2;
   }
   MetadataMsg metadata = 7;
+  string normalised_message = 8;
 }
