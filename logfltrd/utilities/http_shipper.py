@@ -7,12 +7,17 @@ import urllib.request
 
 from google.protobuf.json_format import MessageToDict
 
+from prometheus_client import Counter
+
 # | Config
 DEFAULT_URL = "http://127.0.0.1:8000/anomalies"
 DEFAULT_TIMEOUT = 5.0           # Seconds per HTTP request
 BACKOFF_BASE = 0.5              # Seconds; doubles after every failed attempt
 BACKOFF_MAX = 30.0              # Seconds; longest wait between two attempts
 REJECTED_STATUSES = {400, 413, 422}     # The batch itself is invalid, so it is dropped; anything else is retried
+LOGS_SENT = Counter("logfltrd_shipper_logs_sent_total", "Logs sent by shipper to dest", ["destination"])
+LOGS_REJECTED = Counter("logfltrd_shipper_logs_rejected", "Logs forwarded by shipper, but rejected", ["destination"])
+RETRIES = Counter("logfltrd_shipper_retries_total", "Number of retries made by shipper to dest", ["destination"])
 
 
 def sleep(seconds):
@@ -93,6 +98,7 @@ class HttpShipper:
             try:
                 self.post(body)
                 self.sent += len(batch)
+                LOGS_SENT.labels(destination=self.url).inc(len(batch))
                 return True
             except BrokenPipeError:
                 # Reason: Dry-run stdout closed; not a network failure, so let the caller stop
@@ -101,6 +107,7 @@ class HttpShipper:
                 if error.code in REJECTED_STATUSES:
                     # Reason: The batch itself is invalid; sending it again can't succeed
                     self.dropped += len(batch)
+                    LOGS_REJECTED.labels(destination=self.url).inc(len(batch))
                     print(f"HTTP shipper: {self.url} rejected the batch with {error.code}; dropped {len(batch)} records.", file=sys.stderr)
                     return True
                 # Reason: Server error, rate limit or wrong URL/credentials; the batch is fine, so keep it
@@ -110,6 +117,7 @@ class HttpShipper:
                 problem = f"unreachable ({error})"
 
             print(f"HTTP shipper: {self.url} {problem}; retrying in {delay:g}s.", file=sys.stderr)
+            RETRIES.labels(destination=self.url).inc()
             if not wait(delay):
                 return False
             delay = min(delay * 2, self.max_backoff)

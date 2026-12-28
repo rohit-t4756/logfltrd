@@ -12,10 +12,14 @@ from logfltrd.utilities.model_persistence import ModelPersistence
 from logfltrd.utilities.producer import Producer
 from logfltrd.utilities.consumer import Consumer
 
+from prometheus_client import Counter, start_http_server
+from logfltrd.config import METRICS_PORTS
+
 # | Config
 MODEL_FILE = "logfltrd_model.joblib"
 DEFAULT_ACCEPT_LEVEL = log_pb2.LOG_LEVEL_FATAL      # Logs at or above this level are always forwarded, whatever the score
-
+LOGS_SEEN = Counter("logfltrd_detector_logs_seen_total", "Logs scored by anomaly detector")
+LOGS_FORWARDED = Counter("logfltrd_detector_logs_forwarded_total", "Logs forwarded by anomaly detector as anomalies", ["reason"])
 
 def is_default_accept(entry, level=DEFAULT_ACCEPT_LEVEL):
     """
@@ -134,6 +138,7 @@ if __name__ == '__main__':
     signal.signal(signal.SIGINT, c.stop)
     signal.signal(signal.SIGTERM, c.stop)
 
+    start_http_server(METRICS_PORTS['detector'], addr="127.0.0.1")
     # | | | Operation
     print(f"Anomaly detector started (threshold {threshold}).", file=sys.stderr)
     seen = 0
@@ -149,6 +154,7 @@ if __name__ == '__main__':
                 continue
             for entry, score, model_flag, default_accept in score_stream([entry], model, threshold):
                 seen += 1
+                LOGS_SEEN.inc()
                 if model_flag or default_accept:
                     # Anomaly: hand entry and score to the HTTP shipper 
                     flagged += 1
@@ -156,6 +162,7 @@ if __name__ == '__main__':
                         default_accepted += 1
                     # Pass the incoming key through so a key chosen upstream keeps its partitioning
                     p.produce(to_request_log(entry, score).SerializeToString(), 'log_anomaly_detector', key=msg.key())
+                    LOGS_FORWARDED.labels(reason="flagged by ML model" if model_flag else "log level fatal").inc()
                 # Routine log: let it go
     finally:
         c.close()
