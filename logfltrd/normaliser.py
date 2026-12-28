@@ -13,7 +13,7 @@ from logfltrd.utilities.producer import Producer
 from logfltrd.utilities.consumer import Consumer
 
 from prometheus_client import Counter, start_http_server
-from logfltrd.config import METRICS_PORTS
+from logfltrd.config import METRICS_PORTS, METRICS_HOST
 
 # | Config
 LOGS_SEEN = Counter("logfltrd_normaliser_logs_seen_total", "Logs seen by normaliser")
@@ -107,7 +107,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGINT, c.stop)
     signal.signal(signal.SIGTERM, c.stop)
 
-    start_http_server(METRICS_PORTS['normaliser'], addr="127.0.0.1")
+    start_http_server(METRICS_PORTS['normaliser'], addr=METRICS_HOST)
     # | | | Operation
     print("Normaliser started.", file=sys.stderr)
     processed = 0
