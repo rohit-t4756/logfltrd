@@ -7,8 +7,8 @@ logfltrd sits between your services and your log management service, and forward
 Log management services usually charge by volume, and most logs are routine. logfltrd scores each log with a machine
 learning model, drops the routine ones and sends on the rest in batches.
 
-> **Status: work in progress.** The pipeline works from end to end, but the model isn't good enough to use yet. It drops
-> only about 15–18% of logs and misses more than half of the anomalies. See [Results so far](#results-so-far).
+> **Status: work in progress.** On two sets of real, labelled logs it drops about 95% of lines and still catches every
+> labelled anomaly. It hasn't run on a live service yet. See [Results](#results).
 
 ## How it works
 
@@ -27,8 +27,8 @@ Each stage is a separate Python process in its own container. Labelled arrows ar
 | Stage | What it does |
 |---|---|
 | **Log generator** | Produces synthetic logs from 7 routine and 5 anomaly templates |
-| **Normaliser** | Replaces changing values such as IPs, UUIDs and numbers with placeholders, so similar logs look the same to the model |
-| **Anomaly detector** | Scores each log with an IsolationForest; forwards the unusual ones and every `FATAL` log |
+| **Normaliser** | Replaces changing values such as IPs, emails, UUIDs and numbers with placeholders, so similar logs look the same to the model |
+| **Anomaly detector** | Compares each log with the messages seen in healthy logs; forwards severe ones that look unfamiliar, and every `FATAL` log |
 | **HTTP handler** | Sends flagged logs in batches; one process per destination |
 | **Backend** | Checks each batch and saves it in Postgres |
 
@@ -107,21 +107,55 @@ Every process except the generator and the fake log service has a `/metrics` pag
 1 - sum(increase(logfltrd_detector_logs_forwarded_total[5m])) / sum(increase(logfltrd_detector_logs_seen_total[5m]))
 ```
 
-## Results so far
+## The model
 
-Measured on synthetic logs with the current model:
+The model remembers which messages appear in your healthy logs. It scores a new log by how many words it shares with the
+closest of them, from 0 (nothing in common) to 1 (the same words). Logs are forwarded when they are `WARN` or above, or
+have no level, and score below 0.7.
 
-| Test set | Logs | Real anomalies | Logs dropped | Anomalies caught | Forwarded logs that were anomalies |
-|---|---|---|---|---|---|
-| Mixed | 20,000 | 7.3% | 17.2% | 41.7% | 3.7% |
-| Realistic | 20,000 | 1.9% | 15.3% | 43.9% | 1.0% |
+It's this simple because the alternatives did worse on real logs. The IsolationForest it replaced did no better than
+chance, and a text classifier trained on one system's anomalies found none of the anomalies in our synthetic logs.
 
-**Why it does badly:** the training data is too uniform. After normalising, 50,000 training logs contain only 18 distinct
-rows, so the model has almost nothing to learn from. It even ranks real anomalies as more normal than routine logs, so
-changing the cut-off can't fix it.
+**Train it on your own logs.** The default training data is synthetic. For real use, put a dump of healthy logs from
+your system in `data/` and run `python train_model.py --train your_dump.bin`. There's no tool to capture one from Kafka
+yet; the format is the one `scripts/make_dumps.py` writes. If the dump contains known incidents, list their
+messages in `data/known_bad.txt`, one per line. Otherwise the model learns that they are routine. Train again after big
+changes to your services, because new routine warnings look unfamiliar at first.
 
-**What's next for the model:** train it on real logs from [Loghub](https://github.com/logpai/loghub) and compare it with a
-simple rule. The target is to drop 90% of logs and still catch 95% of anomalies.
+## Results
+
+Each dataset is split by time: the model learns from the earlier part and is tested on the later part.
+
+| Test set | Lines tested | Method | Lines dropped | Anomalous lines caught | Incidents caught | Forwarded lines labelled as anomalies |
+|---|---|---|---|---|---|---|
+| BGL supercomputer | 949,593 | Forward every `FATAL` | 90.6% | 100% | 321 of 321 | 51.9% |
+| | | **Model** | **94.6%** | **100%** | **321 of 321** | **89.6%** |
+| Thunderbird supercomputer | 3,836,527 | **Model** | **96.1%** | **100%** | **31 of 31** | **43.4%** |
+
+An incident is a run of anomalous lines with the same label and no gap over 10 minutes. Thunderbird has no levels, so there's
+no simple rule to compare with.
+
+What these numbers don't show:
+
+- **The BGL result needs `ALWAYS_FORWARD_FATAL=false`.** BGL logs many routine events as `FATAL`. With the default setting the
+  model does no better there than the simple rule.
+- **Known incidents were marked in the training data.** Without that, the model caught only about a third of the incidents in
+  an earlier part of BGL. When Thunderbird's training data was only its first, healthy 877,000 lines, it still caught nearly
+  every anomalous line but 24 of the 31 incidents.
+- **Labels are incomplete.** Many of Thunderbird's "false alarms" are messages like `Too many open files`.
+- **Both systems are supercomputers from the 2000s.** Results on web services may differ. The synthetic logs are too easy to
+  prove much: the model gets all of them right.
+
+To reproduce them, download BGL and Thunderbird from [Loghub](https://github.com/logpai/loghub) and run:
+
+```sh
+python -m scripts.evaluate_loghub bgl BGL.log
+python -m scripts.evaluate_loghub thunderbird Thunderbird.log --max-lines 9591316 --train-share 0.6
+```
+
+The datasets are free for research or academic work. They come from: Jieming Zhu, Shilin He, Pinjia He, Jinyang Liu, Michael R.
+Lyu. [Loghub: A Large Collection of System Log Datasets for AI-driven Log Analytics](https://arxiv.org/abs/2008.06448).
+ISSRE, 2023.
 
 ## Configuration
 
@@ -136,6 +170,7 @@ Every setting is an environment variable, and all but the first two have a defau
 | `LOG_SERVICE_URL` | `http://127.0.0.1:9000/ingest` | Where flagged logs are sent |
 | `STORAGE_URL` | `http://127.0.0.1:8001/anomalies` | The backend's address |
 | `METRICS_HOST` | `127.0.0.1` | Address the metrics pages listen on |
+| `ALWAYS_FORWARD_FATAL` | `true` | Forward every `FATAL` log, even ones the model knows are routine |
 
 Consumer groups and metrics ports can be changed too. See [`logfltrd/config.py`](logfltrd/config.py) and the start of
 each stage.
@@ -147,7 +182,7 @@ backend/        FastAPI app, request validation and database access
 logfltrd/       pipeline stages, model features, and Kafka and HTTP utilities
 migrations/     database schema changes (Alembic)
 proto/          Protocol Buffers schemas
-scripts/        topic creation, training data and the fake log service
+scripts/        topic creation, training data, evaluation and the fake log service
 tests/          test suites
 train_model.py  trains and evaluates the model
 Dockerfile      the one image every stage runs from
@@ -169,9 +204,6 @@ pip install -r requirements-dev.txt
 python -m unittest discover -s tests -t . -v
 ```
 
-13 checks in `tests/test_model.py` fail for now. They describe how good the model should be, and will pass once it is. CI
-runs every other suite.
-
 No test needs Kafka. The ones that use Postgres are skipped unless you give them their own database:
 
 ```sh
@@ -191,7 +223,8 @@ been applied.
 
 ## Known limitations
 
-- **Masking only covers known patterns.** The log service gets the masked message and no IP address, but names, email
-  addresses and IPv6 addresses aren't masked yet. Postgres keeps the original message.
+- **Masking only covers known patterns.** The log service gets the masked message and no IP address, but people's names and
+  secrets such as API keys aren't masked. Postgres keeps the original message.
+- **Repeated anomalies are all forwarded.** One fault that logs the same line 100,000 times sends 100,000 lines.
 - **Logs can arrive twice** after a crash, and duplicates aren't removed.
 - **The sending format is logfltrd's own**, with no authentication. A real log service will need an adapter.
