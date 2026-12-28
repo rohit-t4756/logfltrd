@@ -4,17 +4,17 @@ global:
 scrape_configs:
   - job_name: normaliser
     static_configs:
-      - targets: ["localhost:9101"]
+      - targets: ["normaliser:9101"]
   - job_name: detector
     static_configs:
-      - targets: ["localhost:9102"]
+      - targets: ["detector:9102"]
   - job_name: log_service
     static_configs:
-      - targets: ["localhost:9103"]
+      - targets: ["shipper-log-service:9103"]
   - job_name: storage
     static_configs:
-      - targets: ["localhost:9104"]
+      - targets: ["shipper-storage:9104"]
   - job_name: backend
     metrics_path: /metrics/
     static_configs:
-      - targets: ["localhost:8001"]
+      - targets: ["backend:8001"]

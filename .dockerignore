@@ -1,0 +1,8 @@
+**/__pycache__
+.env
+.git
+.venv
+.vscode
+data
+docs
+models
