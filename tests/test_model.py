@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 from sklearn.exceptions import NotFittedError
@@ -16,14 +17,15 @@ from sklearn.metrics import roc_auc_score
 
 from logfltrd import log_generator
 from logfltrd.proto_schemas import log_pb2
-from logfltrd.features import OovRate, entries_to_rows
+from logfltrd.features import DEFAULT_THRESHOLD, FamiliarityModel, entries_to_rows, message_words, score_rows
 from logfltrd.normaliser import MAX_RECORD_SIZE, normalise_message
 from logfltrd.paths import DATA_DIR, PROJECT_ROOT
 from logfltrd.utilities.model_persistence import ModelPersistence
 from logfltrd.utilities.reader import Reader
-from train_model import Trainer, is_known_anomaly
+from train_model import Trainer, is_known_anomaly, read_known_bad
 
 SEED = 7
+INFO, WARN, ERROR, FATAL = log_pb2.LOG_LEVEL_INFO, log_pb2.LOG_LEVEL_WARN, log_pb2.LOG_LEVEL_ERROR, log_pb2.LOG_LEVEL_FATAL
 UNSEEN_CRASHES = [
     "Kernel panic: segfault in module ext4",
     "Disk quota exhausted on volume [NUM]",
@@ -208,50 +210,80 @@ class TestReaderStream(unittest.TestCase):
         self.assertIn("stdin: truncated length prefix", stderr.getvalue())
 
 
-# | B. OovRate
+# | B. message_words and FamiliarityModel
 
-class TestOovRate(unittest.TestCase):
+class TestMessageWords(unittest.TestCase):
+    def test_masks_numbers_and_case_are_ignored(self):
+        self.assertEqual(message_words("Latency: [NUM]ms for User [ip]"), {"latency", "ms", "for", "user"})
+
+    def test_paths_are_ignored(self):
+        self.assertEqual(message_words("Error loading /home/[USER]/bin/app: denied"), {"error", "loading", "denied"})
+
+    def test_camel_case_is_split(self):
+        self.assertEqual(message_words("NullPointerException"), {"null", "pointer", "exception"})
+
+    def test_non_english_words_count(self):
+        self.assertEqual(message_words("Verbindung getrennt für Gerät"), {"verbindung", "getrennt", "für", "gerät"})
+
+    def test_message_without_words_is_not_empty(self):
+        self.assertEqual(message_words(""), message_words("[NUM]"))
+        self.assertTrue(message_words(""))
+
+
+class TestFamiliarityModel(unittest.TestCase):
     def setUp(self):
-        self.oov = OovRate().fit(np.array(["database health check ok latency [NUM]ms"], dtype=object))
+        self.model = FamiliarityModel().fit(np.array([
+            ["disk check finished on node", WARN],
+            ["user logged in", INFO],
+            ["link lost to storage node", ERROR],
+        ], dtype=object), [False, False, True])
 
-    def rate(self, message):
-        return float(self.oov.transform(np.array([message], dtype=object))[0, 0])
+    def score(self, message, level=ERROR):
+        return float(self.model.decision_function(np.array([[message, level]], dtype=object))[0])
 
-    def test_all_seen_is_zero(self):
-        self.assertEqual(self.rate("database health check"), 0.0)
+    def test_routine_message_scores_one(self):
+        self.assertEqual(self.score("disk check finished on node [NUM]", WARN), 1.0)
 
-    def test_all_unseen_is_one(self):
-        self.assertEqual(self.rate("kernel panic segfault"), 1.0)
+    def test_nothing_in_common_scores_zero(self):
+        self.assertEqual(self.score("kernel panic"), 0.0)
 
-    def test_half_unseen(self):
-        self.assertEqual(self.rate("database panic"), 0.5)
+    def test_similarity_is_shared_words_over_average_size(self):
+        # 4 shared words, 5 in the routine message and 4 in this one
+        self.assertAlmostEqual(self.score("disk check finished node", WARN), 4 / (5 * 4) ** 0.5)
 
-    def test_empty_message_is_zero(self):
-        self.assertEqual(self.rate(""), 0.0)
+    def test_routine_message_at_a_higher_level_is_unfamiliar(self):
+        self.assertEqual(self.score("disk check finished on node", FATAL), 0.0)
 
-    def test_case_insensitive(self):
-        self.assertEqual(self.rate("Database HEALTH"), 0.0)
+    def test_unfamiliar_message_below_min_level_is_routine(self):
+        self.assertEqual(self.score("something new", INFO), 1.0)
 
-    def test_mask_tokens_count_as_seen(self):
-        self.assertEqual(self.rate("latency [NUM]ms"), 0.0)
+    def test_missing_level_can_be_flagged(self):
+        self.assertEqual(self.score("something new", log_pb2.LOG_LEVEL_UNSPECIFIED), 0.0)
+        self.assertEqual(self.score("user logged in", log_pb2.LOG_LEVEL_UNSPECIFIED), 1.0)
 
-    def test_transform_before_fit_raises(self):
+    def test_known_anomaly_is_flagged_at_any_level(self):
+        self.assertEqual(self.score("link lost to storage node", INFO), 0.0)
+
+    def test_known_anomaly_seen_in_training_is_not_routine(self):
+        self.assertEqual(len(self.model.routine_), 2)
+
+    def test_score_before_fit_raises(self):
         with self.assertRaises(NotFittedError):
-            OovRate().transform(np.array(["anything"], dtype=object))
+            score_rows(FamiliarityModel(), np.array([["anything", INFO]], dtype=object))
+
+    def test_full_cache_does_not_change_scores(self):
+        with mock.patch("logfltrd.features.MAX_CACHED_SCORES", 2):
+            first = [self.score(f"disk {word}", WARN) for word in ("a", "check", "finished", "node", "check")]
+        self.assertLessEqual(len(self.model._cache), 2)
+        self.assertEqual(first[1], first[4])
 
 
 # | C. entries_to_rows
 
 class TestEntriesToRows(unittest.TestCase):
     def test_columns_and_values(self):
-        entry = make_entry("User 4821 logged in", "WARN", retry_count=2)
-        row = entries_to_rows([entry])[0]
-        self.assertEqual(list(row), ["User [NUM] logged in", log_pb2.LOG_LEVEL_WARN, 2,
-                                     len("User [NUM] logged in")])
-
-    def test_length_uses_normalised_message(self):
-        entry = make_entry("Latency 123456789ms")
-        self.assertEqual(entries_to_rows([entry])[0][3], len(entry.normalised_message))
+        row = entries_to_rows([make_entry("User 4821 logged in", "WARN")])[0]
+        self.assertEqual(list(row), ["User [NUM] logged in", log_pb2.LOG_LEVEL_WARN])
 
 
 # | D. Model behaviour
@@ -335,13 +367,13 @@ class TestModelPersistence(unittest.TestCase):
         self.tmp.cleanup()
 
     def save(self):
-        self.persistence.save(self.trainer.pipeline, "model.joblib", self.metadata)
+        self.persistence.save(self.trainer.model, "model.joblib", self.metadata)
 
     def test_round_trip_gives_identical_scores(self):
         self.save()
         loaded = self.persistence.load("model.joblib")
         np.testing.assert_array_equal(loaded.decision_function(self.rows),
-                                      self.trainer.pipeline.decision_function(self.rows))
+                                      self.trainer.model.decision_function(self.rows))
 
     def test_save_creates_missing_folder(self):
         self.assertFalse(self.model_dir.exists())
@@ -385,7 +417,7 @@ class TestModelPersistence(unittest.TestCase):
         result = subprocess.run([sys.executable, "-c", script], cwd=PROJECT_ROOT,
                                 capture_output=True, text=True)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "Pipeline")
+        self.assertEqual(result.stdout.strip(), "FamiliarityModel")
 
 
 # | F. Trainer wiring
@@ -416,9 +448,21 @@ class TestTrainer(unittest.TestCase):
             self.trainer.model_save()
         self.assertEqual(len(self.persistence.saved), 1)
         model, _, metadata = self.persistence.saved[0]
-        self.assertIs(model, self.trainer.pipeline)
+        self.assertIs(model, self.trainer.model)
         self.assertEqual(metadata["training_file"], "baseline.bin")
         self.assertEqual(metadata["records"], 1000)
+        self.assertEqual(metadata["threshold"], DEFAULT_THRESHOLD)
+
+    def test_known_bad_messages_are_not_learned_as_routine(self):
+        incident = make_entry("Replica 7 lost quorum", "ERROR")
+        self.reader.files["baseline.bin"] = self.baseline + [incident]
+        with tempfile.TemporaryDirectory() as folder, redirect_stdout(io.StringIO()):
+            path = Path(folder, "known_bad.txt")
+            self.assertEqual(read_known_bad(path), set())
+            path.write_text("Replica 9 lost quorum\n\n")
+            self.trainer.fit("baseline.bin", read_known_bad(path))
+        _, flagged = self.trainer.transform(entries_to_rows([incident]))
+        self.assertTrue(flagged[0])
 
     def test_model_evaluate_returns_metrics(self):
         self.fit()

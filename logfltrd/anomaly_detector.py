@@ -13,7 +13,7 @@ from logfltrd.utilities.producer import Producer
 from logfltrd.utilities.consumer import Consumer
 
 from prometheus_client import Counter, start_http_server
-from logfltrd.config import METRICS_PORTS, METRICS_HOST
+from logfltrd.config import ALWAYS_FORWARD_FATAL, METRICS_PORTS, METRICS_HOST
 
 # | Config
 MODEL_FILE = "logfltrd_model.joblib"
@@ -21,16 +21,17 @@ DEFAULT_ACCEPT_LEVEL = log_pb2.LOG_LEVEL_FATAL      # Logs at or above this leve
 LOGS_SEEN = Counter("logfltrd_detector_logs_seen_total", "Logs scored by anomaly detector")
 LOGS_FORWARDED = Counter("logfltrd_detector_logs_forwarded_total", "Logs forwarded by anomaly detector as anomalies", ["reason"])
 
-def is_default_accept(entry, level=DEFAULT_ACCEPT_LEVEL):
+def is_default_accept(entry, level=DEFAULT_ACCEPT_LEVEL, enabled=ALWAYS_FORWARD_FATAL):
     """
     description: Deterministic rule; True when the log is severe enough to forward without the model
     calls: None
     args:
         entry - log_pb2.LogEntry
         level - int LogLevel, lowest level that is default-accepted
+        enabled - bool, False leaves every log to the model
     out: bool
     """
-    return entry.level >= level
+    return enabled and entry.level >= level
 
 
 def score_stream(entries, model, threshold=DEFAULT_THRESHOLD, batch_size=1):
@@ -42,7 +43,7 @@ def score_stream(entries, model, threshold=DEFAULT_THRESHOLD, batch_size=1):
         is_default_accept() - deterministic level rule
     args:
         entries - iterable of log_pb2.LogEntry
-        model - fitted Pipeline
+        model - fitted FamiliarityModel
         threshold - float, scores below it are flagged
         batch_size - int, records scored per model call; 1 keeps alert latency lowest
     out: generator of (log_pb2.LogEntry, float score, bool model_flag, bool default_accept)
@@ -60,7 +61,7 @@ def process_stream(entries, model, threshold=DEFAULT_THRESHOLD, batch_size=1):
         score_stream() - model score plus both verdicts
     args:
         entries - iterable of log_pb2.LogEntry
-        model - fitted Pipeline
+        model - fitted FamiliarityModel
         threshold - float, scores below it are flagged
         batch_size - int, records scored per model call; 1 keeps alert latency lowest
     out: generator of (log_pb2.LogEntry, float score, bool is_anomaly); score is always the real model score
@@ -113,7 +114,7 @@ if __name__ == '__main__':
     """
     description: Load the model and its cut-off; Score every normalised log from Kafka; Forward model-flagged and default-accept logs; Report counts on stop
     calls:
-        ModelPersistence.load() - read the fitted pipeline
+        ModelPersistence.load() - read the fitted model
         ModelPersistence.load_metadata() - read the sidecar for the cut-off
         Consumer.consume() - yield normalised logs; commit each after it is handled
         decode_log_entry() - decode one log

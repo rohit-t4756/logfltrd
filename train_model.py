@@ -1,8 +1,10 @@
+import argparse
+
 import numpy as np
 from sklearn.metrics import classification_report, confusion_matrix, precision_recall_fscore_support
 
 from logfltrd.proto_schemas import log_pb2
-from logfltrd.features import build_pipeline, entries_to_rows, score_rows
+from logfltrd.features import DEFAULT_THRESHOLD, FamiliarityModel, entries_to_rows, score_rows
 from logfltrd.log_generator import ANOMALY_TEMPLATES
 from logfltrd.normaliser import normalise_message
 from logfltrd.paths import DATA_DIR, MODEL_DIR
@@ -11,6 +13,8 @@ from logfltrd.utilities.reader import Reader
 
 # | Config
 BASELINE_FILE = "train_baseline.bin"
+# Optional; known anomalies that are in the baseline, one message per line, so they don't count as routine
+KNOWN_BAD_FILE = "known_bad.txt"
 VALIDATION_FILES = ["val_mixed.bin", "val_realistic.bin"]
 MODEL_FILE = "logfltrd_model.joblib"
 
@@ -36,6 +40,18 @@ def is_known_anomaly(message):
     return message.startswith(ANOMALY_PREFIXES)
 
 
+def read_known_bad(path):
+    """
+    description: Read the known anomalies from a text file and normalise them
+    calls: normalise_message() - mask volatile values like the normaliser stage does
+    args: path (Path, one message per line)
+    out: set of str; empty if the file doesn't exist
+    """
+    if not path.exists():
+        return set()
+    return {normalise_message(line.strip()) for line in path.read_text().splitlines() if line.strip()}
+
+
 # | Trainer
 
 class Trainer:
@@ -49,44 +65,44 @@ class Trainer:
     def __init__(self, reader, persistence):
         self.reader = reader
         self.persistence = persistence
-        self.pipeline = build_pipeline()
+        self.model = FamiliarityModel()
         self.training_file = None
         self.training_records = 0
 
-    def fit(self, filename):
+    def fit(self, filename, known_bad=frozenset()):
         """
-        description: Read the baseline dump and fit the pipeline on it
+        description: Read the baseline dump and fit the model on it
         calls:
             reader.read() - load LogEntry records
             entries_to_rows() - build feature rows
-            pipeline.fit() - fit features and IsolationForest
-        args: filename (str, baseline dump)
+            model.fit() - remember the routine messages
+        args: filename (str, baseline dump), known_bad (set of normalised messages that are anomalies)
         out: None
         """
         rows = entries_to_rows(self.reader.read(filename))
-        self.pipeline.fit(rows)
+        self.model.fit(rows, [message in known_bad for message in rows[:, 0]])
         self.training_file = filename
         self.training_records = len(rows)
-        print(f"Fitted on {self.training_records} records from {filename}.")
+        print(f"Fitted on {self.training_records} records from {filename}: {len(self.model.routine_)} routine messages, {len(self.model.known_bad_)} known anomalies.")
 
     def transform(self, rows):
         """
-        description: Score feature rows with the fitted pipeline
+        description: Score feature rows with the fitted model
         calls: score_rows() - shared scoring rule; raises NotFittedError if fit() has not run
         args: rows (output of entries_to_rows)
-        out: (scores, is_anomaly); lower scores are more anomalous, and a score below 0 is what predict() flags as -1
+        out: (scores, is_anomaly); lower scores are more anomalous
         """
-        return score_rows(self.pipeline, rows)
+        return score_rows(self.model, rows)
 
     def model_save(self):
         """
-        description: Persist the fitted pipeline with its training details
+        description: Persist the fitted model with its cut-off and training details
         calls: persistence.save() - write the model and sidecar
         args: None
         out: Path of the saved model
         """
-        metadata = {"training_file": self.training_file, "records": self.training_records}
-        model_path = self.persistence.save(self.pipeline, MODEL_FILE, metadata)
+        metadata = {"training_file": self.training_file, "records": self.training_records, "threshold": DEFAULT_THRESHOLD}
+        model_path = self.persistence.save(self.model, MODEL_FILE, metadata)
         print(f"Saved model to {model_path}.")
         return model_path
 
@@ -117,7 +133,7 @@ class Trainer:
 
     def evaluate_unseen(self, messages=UNSEEN_CRASH_MESSAGES):
         """
-        description: Check whether crash messages made of unseen words are flagged; Print each one's score and OOV rate
+        description: Check whether crash messages made of unseen words are flagged; Print each one's score
         calls:
             normalise_message() - mask volatile values like the normaliser stage does
             transform() - score the messages
@@ -132,13 +148,11 @@ class Trainer:
             entry.level = log_pb2.LOG_LEVEL_ERROR
             entries.append(entry)
 
-        rows = entries_to_rows(entries)
-        scores, flagged = self.transform(rows)
-        oov_rates = self.pipeline.named_steps["features"].named_transformers_["oov_rate"].transform(rows[:, 0])
+        scores, flagged = self.transform(entries_to_rows(entries))
 
         print(f"\n== Unseen crash messages: {flagged.sum()} of {len(messages)} flagged")
-        for message, score, is_flagged, oov in zip(messages, scores, flagged, oov_rates[:, 0]):
-            print(f"  {'FLAGGED' if is_flagged else 'missed '}  score={score:+.3f}  oov={oov:.2f}  {message}")
+        for message, score, is_flagged in zip(messages, scores, flagged):
+            print(f"  {'FLAGGED' if is_flagged else 'missed '}  score={score:.2f}  {message}")
         return int(flagged.sum())
 
 
@@ -150,17 +164,20 @@ if __name__ == '__main__':
         Trainer.model_save() - persist the model
         Trainer.model_evaluate() - metrics per validation dump
         Trainer.evaluate_unseen() - zero-day check
-    args: None
+    args: CLI arguments
     out: None
     """
 
     # | | | Initialise
+    parser = argparse.ArgumentParser(description="Train the model on a dump of healthy logs, save it and evaluate it.")
+    parser.add_argument('--train', default=BASELINE_FILE, help=f'Dump of healthy logs in ./data (default {BASELINE_FILE})')
+    args = parser.parse_args()
     reader = Reader(DATA_DIR)
     persistence = ModelPersistence(MODEL_DIR)
     trainer = Trainer(reader, persistence)
 
     # | | | Operation
-    trainer.fit(BASELINE_FILE)
+    trainer.fit(args.train, read_known_bad(DATA_DIR / KNOWN_BAD_FILE))
     trainer.model_save()
     for validation_file in VALIDATION_FILES:
         # Precaution: Validation dumps are optional; skip any that have not been captured

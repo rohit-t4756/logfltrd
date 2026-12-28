@@ -6,17 +6,17 @@ from contextlib import redirect_stderr
 
 from logfltrd.proto_schemas import log_pb2, pre_request_pb2
 from logfltrd.anomaly_detector import decode_log_entry, is_default_accept, process_stream, to_request_log
-from logfltrd.features import build_pipeline, entries_to_rows
+from logfltrd.features import FamiliarityModel, entries_to_rows
 from logfltrd.paths import PROJECT_ROOT
 from tests.test_model import SEED, generate_entries
 
-# These tests check the wiring only. Detection quality is a model problem (see CLAUDE.md, Model status).
+# These tests check the wiring only. Detection quality is tested in test_model.py.
 
 
 class TestProcessStream(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.model = build_pipeline().fit(entries_to_rows(generate_entries(1000, anomaly_rate=0.0, seed=SEED)))
+        cls.model = FamiliarityModel().fit(entries_to_rows(generate_entries(1000, anomaly_rate=0.0, seed=SEED)))
         cls.entries = generate_entries(50, anomaly_rate=0.3, seed=SEED + 10)
 
     def run_stream(self, **kwargs):
@@ -70,6 +70,9 @@ class TestIsDefaultAccept(unittest.TestCase):
                       log_pb2.LOG_LEVEL_DEBUG, log_pb2.LOG_LEVEL_UNSPECIFIED):
             with self.subTest(level=log_pb2.LogLevel.Name(level)):
                 self.assertFalse(is_default_accept(self.entry(level)))
+
+    def test_rule_can_be_turned_off(self):
+        self.assertFalse(is_default_accept(self.entry(log_pb2.LOG_LEVEL_FATAL), enabled=False))
 
     def test_custom_level_widens_the_rule(self):
         self.assertTrue(is_default_accept(self.entry(log_pb2.LOG_LEVEL_ERROR), level=log_pb2.LOG_LEVEL_ERROR))

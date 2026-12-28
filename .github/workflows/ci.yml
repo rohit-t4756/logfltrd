@@ -37,4 +37,4 @@ jobs:
           pip install -r requirements-dev.txt
       - name: Test with pytest
         run: |
-          python -m unittest -v tests.test_normaliser tests.test_reader tests.test_writer tests.test_kafka tests.test_detector tests.test_http_handler tests.test_backend_api tests.test_db_persistence
+          python -m unittest -v tests.test_normaliser tests.test_reader tests.test_writer tests.test_kafka tests.test_detector tests.test_http_handler tests.test_backend_api tests.test_db_persistence tests.test_model
