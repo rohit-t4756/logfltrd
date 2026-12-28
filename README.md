@@ -22,7 +22,7 @@ flowchart LR
     H2 --> B[FastAPI backend] --> P[(Postgres)]
 ```
 
-Each stage is a separate Python process. Labelled arrows are Kafka topics, and the rest are HTTP or database calls.
+Each stage is a separate Python process in its own container. Labelled arrows are Kafka topics, and the rest are HTTP or database calls.
 
 | Stage | What it does |
 |---|---|
@@ -42,16 +42,13 @@ Each stage is a separate Python process. Labelled arrows are Kafka topics, and t
 
 ## Getting started
 
-You need Linux, Docker with Compose, and Python 3.14 (the version CI uses).
+You need Docker with Compose, and Python 3.14 to train the model.
 
-**1. Install**
+**1. Get the code**
 
 ```sh
 git clone https://github.com/rohit-t4756/logfltrd.git
 cd logfltrd
-python -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
 ```
 
 **2. Create a `.env` file** in the project folder. Use the same password on both lines, with only letters and numbers:
@@ -61,44 +58,36 @@ POSTGRES_PASSWORD=choose-a-password
 DATABASE_URL=postgresql://logfltrd:choose-a-password@localhost:5433/logfltrd
 ```
 
-**3. Start Kafka, Postgres and Prometheus**, then create the topics and the database table:
+**3. Train the model.** It isn't in the repository, so build the training data and train it once:
 
 ```sh
-docker compose up -d
-python -m scripts.create_topics
-alembic upgrade head
-```
-
-If `create_topics` can't connect, Kafka is still starting. Wait a few seconds and run it again.
-
-**4. Train the model.** It isn't in the repository, so build the training data and train it once:
-
-```sh
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
 python -m scripts.make_dumps
 python train_model.py
 ```
 
 ## Running it
 
-Run each command in its own terminal, in this order, with the virtual environment active:
-
 ```sh
-uvicorn scripts.fake_log_service:app --port 9000              # stands in for a log management service
-uvicorn backend.main:backend --env-file .env --port 8001
-python -m logfltrd.normaliser
-python -m logfltrd.anomaly_detector
-python -m logfltrd.http_handler --dest log_service
-python -m logfltrd.http_handler --dest storage
-python -m logfltrd.log_generator --count 200
+docker compose up -d --build
+docker compose ps -a
 ```
 
-Then count the logs that reached Postgres:
+This starts every stage, Kafka, Postgres and Prometheus, along with a stand-in for the log management service. It also
+creates the Kafka topics and the database table. `create-topics` and `migrate` should say `Exited (0)`, and everything
+else `Up`.
+
+Send some logs through, then count the ones that reached Postgres:
 
 ```sh
+docker compose run --rm generator python -m logfltrd.log_generator --count 200
 docker compose exec postgres psql -U logfltrd -d logfltrd -c "select count(*) from anomalies"
 ```
 
-Stop each process with Ctrl+C, and the containers with `docker compose stop`.
+`docker compose logs <service>` shows what a service is doing, and `docker compose down` stops everything and keeps the
+data.
 
 **Generator options:** `--count N` (default 50000), `--anomaly-rate R` from 0 to 1 (default 0.07), and `--no-throttle` to
 go faster than 20 logs per second.
@@ -136,15 +125,17 @@ simple rule. The target is to drop 90% of logs and still catch 95% of anomalies.
 
 ## Configuration
 
-Every setting is an environment variable, and all but the first two have a default.
+Every setting is an environment variable, and all but the first two have a default. The containers get theirs from
+`docker-compose.yml`, which replaces the addresses below with service names.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `DATABASE_URL` | required | Postgres address, for the backend and migrations |
+| `DATABASE_URL` | required | Postgres address, for running the backend or migrations outside Docker |
 | `POSTGRES_PASSWORD` | required | Password for the Postgres container |
 | `BROKERS` | `localhost:9092` | Kafka address |
 | `LOG_SERVICE_URL` | `http://127.0.0.1:9000/ingest` | Where flagged logs are sent |
 | `STORAGE_URL` | `http://127.0.0.1:8001/anomalies` | The backend's address |
+| `METRICS_HOST` | `127.0.0.1` | Address the metrics pages listen on |
 
 Consumer groups and metrics ports can be changed too. See [`logfltrd/config.py`](logfltrd/config.py) and the start of
 each stage.
@@ -159,18 +150,35 @@ proto/          Protocol Buffers schemas
 scripts/        topic creation, training data and the fake log service
 tests/          test suites
 train_model.py  trains and evaluates the model
+Dockerfile      the one image every stage runs from
 ```
 
 ## Development
 
-Run the tests:
+To work on one stage, stop its container and run it from your terminal instead, for example:
 
 ```sh
+docker compose stop normaliser
+python -m logfltrd.normaliser
+```
+
+Install the test packages and run the tests:
+
+```sh
+pip install -r requirements-dev.txt
 python -m unittest discover -s tests -t . -v
 ```
 
 13 checks in `tests/test_model.py` fail for now. They describe how good the model should be, and will pass once it is. CI
-runs every other suite. None of them need Kafka or Postgres.
+runs every other suite.
+
+No test needs Kafka. The ones that use Postgres are skipped unless you give them their own database:
+
+```sh
+docker compose exec postgres createdb -U logfltrd logfltrd_test      # once
+TEST_DATABASE_URL=postgresql://logfltrd:choose-a-password@localhost:5433/logfltrd_test \
+  python -m unittest -v tests.test_db_persistence
+```
 
 After changing a file in `proto/`, regenerate the Python code:
 
@@ -183,19 +191,7 @@ been applied.
 
 ## Known limitations
 
-- **Private data is forwarded.** The model reads the masked message, but the original message and IP address are sent on.
-  Don't connect a real log service until this is fixed.
+- **Masking only covers known patterns.** The log service gets the masked message and no IP address, but names, email
+  addresses and IPv6 addresses aren't masked yet. Postgres keeps the original message.
 - **Logs can arrive twice** after a crash, and duplicates aren't removed.
 - **The sending format is logfltrd's own**, with no authentication. A real log service will need an adapter.
-- **There are no automated tests for the backend yet.**
-
-## Roadmap
-
-- [x] Kafka pipeline with masking, scoring and batched sending
-- [x] Postgres storage and Prometheus metrics
-- [ ] A model trained on real logs
-- [ ] Send masked messages only
-- [ ] Backend tests
-- [ ] Start everything with one command
-- [ ] Dashboard
-- [ ] Raspberry Pi 5 deployment and benchmarks
