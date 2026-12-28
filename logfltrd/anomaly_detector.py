@@ -13,7 +13,7 @@ from logfltrd.utilities.producer import Producer
 from logfltrd.utilities.consumer import Consumer
 
 from prometheus_client import Counter, start_http_server
-from logfltrd.config import METRICS_PORTS
+from logfltrd.config import METRICS_PORTS, METRICS_HOST
 
 # | Config
 MODEL_FILE = "logfltrd_model.joblib"
@@ -139,7 +139,7 @@ if __name__ == '__main__':
     signal.signal(signal.SIGINT, c.stop)
     signal.signal(signal.SIGTERM, c.stop)
 
-    start_http_server(METRICS_PORTS['detector'], addr="127.0.0.1")
+    start_http_server(METRICS_PORTS['detector'], addr=METRICS_HOST)
     # | | | Operation
     print(f"Anomaly detector started (threshold {threshold}).", file=sys.stderr)
     seen = 0

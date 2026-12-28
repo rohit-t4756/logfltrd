@@ -34,3 +34,5 @@ METRICS_PORTS = {
     "log_service" :         int(os.getenv("SHIPPER_METRICS_PORT", "9103")),
     "storage" :         int(os.getenv("STORAGE_METRICS_PORT", "9104"))
 }
+
+METRICS_HOST = os.getenv("METRICS_HOST", "127.0.0.1")
