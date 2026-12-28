@@ -48,6 +48,23 @@ class TestNormaliseMessage(unittest.TestCase):
         self.assertNormalises("Payment processed for transaction tx_55123",
                               "Payment processed for transaction tx_[NUM]")
 
+    def test_email(self):
+        self.assertNormalises("Mail sent to jo.smith+x@mail.example.co.uk", "Mail sent to [EMAIL]")
+
+    def test_ipv6(self):
+        for address in ("fe80::1ff:fe23:4567:890a", "2001:db8:85a3:0:0:8a2e:370:7334", "::1", "::ffff:10.0.0.1"):
+            with self.subTest(address=address):
+                self.assertNormalises(f"Connection from {address} closed", "Connection from [ip] closed")
+
+    def test_times_and_code_names_are_not_ipv6(self):
+        self.assertNormalises("Done at 12:30:45 in std::vector", "Done at [NUM]:[NUM]:[NUM] in std::vector")
+
+    def test_hardware_address(self):
+        self.assertNormalises("Card 00:1B:44:11:3A:B7 is up", "Card [HEX] is up")
+
+    def test_user_name_in_home_folder(self):
+        self.assertNormalises("Can't open /home/josmith/app/config: denied", "Can't open /home/[USER]/app/config: denied")
+
     def test_same_template_collapses(self):
         a = normalise_message("Database health check OK. Latency: 12ms")
         b = normalise_message("Database health check OK. Latency: 487ms")
