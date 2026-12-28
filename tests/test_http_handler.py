@@ -15,7 +15,8 @@ from logfltrd.utilities.http_shipper import HttpShipper
 
 def make_record(i):
     record = pre_request_pb2.RequestLog(service="auth", level=log_pb2.LOG_LEVEL_ERROR, trace_id=f"t{i}",
-                                        original_message=f"failure {i}", anomaly_score=-0.25)
+                                        original_message=f"failure {i}", normalised_message="failure [NUM]",
+                                        anomaly_score=-0.25)
     record.timestamp.FromSeconds(1_700_000_000 + i)
     record.metadata.ip = "10.0.0.1"
     record.metadata.retry_count = i
@@ -131,12 +132,30 @@ class TestDecodeRequestLog(unittest.TestCase):
 
 
 class TestPayload(unittest.TestCase):
-    def test_fields_survive_as_json(self):
-        body = json.loads(HttpShipper._to_payload([make_record(2)]))
+    def test_original_message_and_ip_are_left_out_by_default(self):
+        body = HttpShipper()._to_payload([make_record(2)])
+        self.assertNotIn(b"failure 2", body)
+        self.assertNotIn(b"10.0.0.1", body)
+        anomaly = json.loads(body)["anomalies"][0]
+        self.assertEqual(anomaly["normalised_message"], "failure [NUM]")
+        self.assertEqual(anomaly["metadata"], {"retry_count": 2})
+
+    def test_record_without_a_masked_message_does_not_leak_the_original(self):
+        # Records queued in Kafka before RequestLog had normalised_message
+        record = make_record(2)
+        record.ClearField("normalised_message")
+        self.assertNotIn(b"failure 2", HttpShipper()._to_payload([record]))
+
+    def test_only_storage_gets_raw_logs(self):
+        self.assertEqual([name for name, dest in DESTINATIONS.items() if dest["raw"]], ["storage"])
+
+    def test_raw_fields_survive_as_json(self):
+        body = json.loads(HttpShipper(raw=True)._to_payload([make_record(2)]))
         anomaly = body["anomalies"][0]
         self.assertEqual(anomaly["service"], "auth")
         self.assertEqual(anomaly["level"], "LOG_LEVEL_ERROR")
         self.assertEqual(anomaly["trace_id"], "t2")
+        self.assertEqual(anomaly["original_message"], "failure 2")
         self.assertAlmostEqual(anomaly["anomaly_score"], -0.25)
         self.assertEqual(anomaly["metadata"], {"ip": "10.0.0.1", "retry_count": 2})
         self.assertTrue(anomaly["timestamp"].endswith("Z"))

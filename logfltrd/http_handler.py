@@ -130,7 +130,7 @@ if __name__ == '__main__':
     # | | | Initialise
     args = parse_args()
     shipper_class = DryRunShipper if args.dry_run else HttpShipper
-    shipper = shipper_class(args.url, timeout=args.timeout)
+    shipper = shipper_class(args.url, timeout=args.timeout, raw=DESTINATIONS[args.dest]["raw"])
     c = Consumer(DESTINATIONS[args.dest]["group"])
     # Graceful shutdown: try to send and commit the open batch, then exit
     signal.signal(signal.SIGINT, c.stop)

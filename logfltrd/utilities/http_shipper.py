@@ -40,27 +40,35 @@ class HttpShipper:
         timeout - float, seconds per request
         backoff - float, seconds before the first retry; doubles each time
         max_backoff - float, longest wait between two attempts
+        raw - bool, True sends the original message and IP; False (default) sends the masked message instead
     out: None
     """
 
-    def __init__(self, url=DEFAULT_URL, timeout=DEFAULT_TIMEOUT, backoff=BACKOFF_BASE, max_backoff=BACKOFF_MAX):
+    def __init__(self, url=DEFAULT_URL, timeout=DEFAULT_TIMEOUT, backoff=BACKOFF_BASE, max_backoff=BACKOFF_MAX, raw=False):
         self.url = url
         self.timeout = timeout
         self.backoff = backoff
         self.max_backoff = max_backoff
+        self.raw = raw
         # Records delivered and records rejected as invalid
         self.sent = 0
         self.dropped = 0
 
-    @staticmethod
-    def _to_payload(batch):
+    def _to_payload(self, batch):
         """
-        description: Turn a batch of RequestLog records into the JSON body of one POST
+        description: Turn a batch of RequestLog records into the JSON body of one POST; Leave out the original message and IP unless raw is set
         calls: MessageToDict() - protobuf to dict; enums become names, timestamps become RFC 3339 strings
         args: batch (list of pre_request_pb2.RequestLog)
         out: bytes, UTF-8 JSON {"anomalies": [...]}
         """
         anomalies = [MessageToDict(record, preserving_proto_field_name=True) for record in batch]
+        for anomaly in anomalies:
+            if self.raw:
+                # The original message already says everything the masked one does
+                anomaly.pop("normalised_message", None)
+            else:
+                anomaly.pop("original_message", None)
+                anomaly.get("metadata", {}).pop("ip", None)
         return json.dumps({"anomalies": anomalies}).encode("utf-8")
 
 

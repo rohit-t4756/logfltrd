@@ -13,14 +13,17 @@ TOPIC = {
 }
 
 # Where flagged logs are sent; Each destination has its own consumer group, so each gets every record and one being down never holds up the other
+# raw: True sends the original message and IP, so only use it for a destination we own; False sends the masked message instead
 DESTINATIONS = {
     "log_service" : {
         "group" :   os.getenv("SHIPPER_GROUP", "shipper_group"),
-        "url" :     os.getenv("LOG_SERVICE_URL", "http://127.0.0.1:9000/ingest")
+        "url" :     os.getenv("LOG_SERVICE_URL", "http://127.0.0.1:9000/ingest"),
+        "raw" :     False
     },
     "storage" : {
         "group" :   os.getenv("STORAGE_GROUP", "storage_group"),
-        "url" :     os.getenv("STORAGE_URL", "http://127.0.0.1:8001/anomalies")
+        "url" :     os.getenv("STORAGE_URL", "http://127.0.0.1:8001/anomalies"),
+        "raw" :     True
     }
 }
 
