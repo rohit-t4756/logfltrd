@@ -1,2 +1,2 @@
 -r requirements.txt
-httpx2==2.18.2
+httpx2==2.18.4
