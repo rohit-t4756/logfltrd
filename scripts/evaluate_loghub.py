@@ -74,6 +74,28 @@ def load(dataset, path, max_lines=None):
     return rows, np.array(line_ids), np.array(labels), np.array(times)
 
 
+# | Training data
+
+def training_rows(line_ids, labels, incidents, row_count):
+    """
+    description: Pick the rows to train on, and which of them to mark as known incidents
+    calls: None
+    args:
+        line_ids - array, row number of each training line
+        labels - array of str, label of each training line
+        incidents - str; "listed" marks past incidents, "removed" leaves them out, "left-in" keeps them as if they were routine
+        row_count - int, number of distinct rows in the whole dataset
+    out: (row numbers to train on, bool array saying which rows are known incidents)
+    """
+    is_bad = labels != NORMAL_LABEL
+    bad = np.zeros(row_count, dtype=bool)
+    if incidents == "listed":
+        bad[line_ids[is_bad]] = True
+    elif incidents == "removed":
+        line_ids = line_ids[~is_bad]
+    return np.unique(line_ids), bad
+
+
 # | Measuring
 
 def find_incidents(labels, times):
@@ -118,6 +140,7 @@ if __name__ == "__main__":
     description: Train on the first part of a labelled Loghub dataset and test on the rest, next to a simple level rule
     calls:
         load() - read the dataset
+        training_rows() - pick what to learn from
         FamiliarityModel.fit() - learn from the first part
         report() - print the measures on the second part
     args: CLI arguments
@@ -131,6 +154,7 @@ if __name__ == "__main__":
     parser.add_argument('--train-share', type=float, default=0.8, help='Share of the lines to train on, oldest first (default 0.8)')
     parser.add_argument('--max-lines', type=int, help='Read only this many lines')
     parser.add_argument('--min-level', type=int, default=DEFAULT_MIN_LEVEL, help=f'Lowest level to flag unfamiliar messages at (default {DEFAULT_MIN_LEVEL}, WARN)')
+    parser.add_argument('--incidents', choices=["listed", "removed", "left-in"], default="listed", help='What to do with past incidents in the training part: list them for the model, remove them, or leave them in as if they were routine (default listed)')
     args = parser.parse_args()
 
     # | | | Operation
@@ -138,15 +162,13 @@ if __name__ == "__main__":
     split = int(len(line_ids) * args.train_share)
     # Reason: a random split would put near-copies of the test lines in training, so split by time
     train_ids, test_ids = line_ids[:split], line_ids[split:]
-    known = np.unique(train_ids)
-    bad = np.zeros(len(rows), dtype=bool)
-    bad[train_ids[labels[:split] != NORMAL_LABEL]] = True
+    known, bad = training_rows(train_ids, labels[:split], args.incidents, len(rows))
     model = FamiliarityModel(args.min_level).fit(rows[known], bad[known])
 
     incidents = find_incidents(labels[split:], times[split:])
     if incidents.max() < 0:
         sys.exit("The test part has no anomalies; use more lines or a smaller --train-share.")
-    print(f"Trained on {split} lines ({len(known)} distinct). Testing on {len(test_ids)}: {(incidents >= 0).mean():.2%} anomalous, {incidents.max() + 1} incidents.")
+    print(f"Trained on {split} lines ({len(known)} distinct, past incidents {args.incidents}). Testing on {len(test_ids)}: {(incidents >= 0).mean():.2%} anomalous, {incidents.max() + 1} incidents.")
     levels = rows[test_ids, 1].astype(int)
     if levels.any():
         report("Rule: every FATAL", levels >= FATAL, incidents)

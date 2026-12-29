@@ -200,6 +200,8 @@ python -m scripts.evaluate_loghub bgl BGL.log
 python -m scripts.evaluate_loghub thunderbird Thunderbird.log --max-lines 9591316 --train-share 0.6
 ```
 
+Add `--incidents removed` or `--incidents left-in` for the results without marked incidents.
+
 The datasets are free for research or academic work. They come from: Jieming Zhu, Shilin He, Pinjia He, Jinyang Liu, Michael R.
 Lyu. [Loghub: A Large Collection of System Log Datasets for AI-driven Log Analytics](https://arxiv.org/abs/2008.06448).
 ISSRE, 2023.

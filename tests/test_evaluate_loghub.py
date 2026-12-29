@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from logfltrd.proto_schemas import log_pb2
-from scripts.evaluate_loghub import find_incidents, load, report
+from scripts.evaluate_loghub import find_incidents, load, report, training_rows
 
 BGL_LINES = """\
 - 1117838570 2005.06.03 R02 2005-06-03-15.42.50 R02 RAS KERNEL INFO 12 parity errors corrected
@@ -39,6 +39,15 @@ class TestLoad(unittest.TestCase):
 
     def test_max_lines(self):
         self.assertEqual(len(self.load("bgl", BGL_LINES, max_lines=2)[1]), 2)
+
+
+class TestTrainingRows(unittest.TestCase):
+    def test_past_incidents_can_be_listed_removed_or_left_in(self):
+        line_ids, labels = np.array([0, 1, 0, 2]), np.array(["-", "A", "-", "-"])
+        expected = {"listed": ([0, 1, 2], [1]), "removed": ([0, 2], []), "left-in": ([0, 1, 2], [])}
+        for incidents, (known, bad) in expected.items():
+            rows, is_bad = training_rows(line_ids, labels, incidents, row_count=4)
+            self.assertEqual((rows.tolist(), np.nonzero(is_bad)[0].tolist()), (known, bad), incidents)
 
 
 class TestMeasures(unittest.TestCase):
