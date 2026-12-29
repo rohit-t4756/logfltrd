@@ -11,7 +11,7 @@ import sklearn
 
 class ModelPersistence:
     """
-    description: Saves and loads the fitted pipeline with joblib, plus a JSON sidecar describing it
+    description: Saves and loads the fitted model with joblib, plus a JSON sidecar describing it
     calls: None
     args: model_dir (folder for the model files)
     out: None
@@ -31,10 +31,10 @@ class ModelPersistence:
 
     def save(self, model, filename, metadata):
         """
-        description: Write the fitted pipeline and a sidecar with the scikit-learn version and training details
+        description: Write the fitted model and a sidecar with the scikit-learn version and training details
         calls:
-            joblib.dump() - persist the whole fitted pipeline (vocabularies, scaler stats, trees)
-        args: model (fitted Pipeline), filename (str), metadata (dict of training details)
+            joblib.dump() - persist the whole fitted model
+        args: model (fitted FamiliarityModel), filename (str), metadata (dict of training details)
         out: Path of the saved model
         """
         self.model_dir.mkdir(parents=True, exist_ok=True)
@@ -48,10 +48,10 @@ class ModelPersistence:
 
     def load(self, filename):
         """
-        description: Load a saved pipeline; Warn if it was saved with a different scikit-learn version
-        calls: joblib.load() - read the fitted pipeline back
+        description: Load a saved model; Warn if it was saved with a different scikit-learn version
+        calls: joblib.load() - read the fitted model back
         args: filename (str)
-        out: fitted Pipeline
+        out: fitted FamiliarityModel
         """
         sidecar_path = self._sidecar_path(filename)
         if sidecar_path.exists():

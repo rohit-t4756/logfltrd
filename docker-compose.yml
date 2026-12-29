@@ -118,7 +118,7 @@ services:
       retries: 12
 
   kafka-ui:
-    image: provectuslabs/kafka-ui:latest
+    image: provectuslabs/kafka-ui:v0.7.2
     container_name: logfltrd_kafka-ui
     ports:
       - "127.0.0.1:8080:8080"

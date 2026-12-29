@@ -29,7 +29,7 @@ backend.mount("/metrics", make_asgi_app())
 # -------------------------------------------------------------
 @backend.get("/")
 async def root():
-    return {"message" : "Hola Sekai"}
+    return {"message" : "logfltrd backend; see /docs for the API"}
 
 
 # ------------------------------------------------------------- Anomaly handling
