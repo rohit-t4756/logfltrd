@@ -77,7 +77,8 @@ services:
     command: python -m logfltrd.http_handler --dest log_service
     environment: 
       <<: *stage-env
-      LOG_SERVICE_URL: http://fake-log-service:9000/ingest
+      LOG_SERVICE_URL: ${LOG_SERVICE_URL:-http://fake-log-service:9000/v1/logs}
+      LOG_SERVICE_HEADERS: ${LOG_SERVICE_HEADERS:-}
     depends_on: *needs-topics
   
   shipper-storage:
