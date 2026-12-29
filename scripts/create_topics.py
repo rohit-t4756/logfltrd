@@ -6,7 +6,10 @@ from confluent_kafka.admin import AdminClient, NewTopic
 # | Config
 NUM_PARTITIONS = 3
 REPLICATION_FACTOR = 1      # Single broker in docker-compose.yml
-RETENTION_MS = 7 * 24 * 3600 * 1000
+DAY_MS = 24 * 3600 * 1000
+RETENTION_MS = 7 * DAY_MS
+# Failed logs wait for someone to fix the cause, so keep them longer
+DEAD_LETTER_RETENTION_MS = 30 * DAY_MS
 
 
 if __name__ == "__main__":
@@ -23,7 +26,7 @@ if __name__ == "__main__":
             topic,
             num_partitions=NUM_PARTITIONS,
             replication_factor=REPLICATION_FACTOR,
-            config={"retention.ms": str(RETENTION_MS)},
+            config={"retention.ms": str(DEAD_LETTER_RETENTION_MS if topic == TOPIC["dead_letter"] else RETENTION_MS)},
         )
         for topic in TOPIC.values()
     ])

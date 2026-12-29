@@ -26,7 +26,7 @@ class Producer:
         if err is not None:
             self.delivery_error = err
 
-    def produce(self, value, topic_key, key=None):
+    def produce(self, value, topic_key, key=None, headers=None):
         """
         description: Send one record and wait for its delivery report; Skip records the client or broker rejects as too large
         calls:
@@ -36,12 +36,13 @@ class Producer:
             value - bytes, raw SerializeToString() output (no length prefix)
             topic_key - key into config.TOPIC, e.g. 'log_normalizer'
             key - bytes/str or None; None lets Kafka spread records across partitions
+            headers - list of (str, str) or None, Kafka headers stored next to the value
         out: bool, True if delivered, False if skipped as oversized
         raises: KafkaException for any other failure, so the caller never commits the input offset
         """
         self.delivery_error = None
         try:
-            self.producer.produce(TOPIC[topic_key], key=key, value=value, on_delivery=self.on_delivery)
+            self.producer.produce(TOPIC[topic_key], key=key, value=value, headers=headers, on_delivery=self.on_delivery)
         except KafkaException as e:
             # Reason: Client-side size check failed; only this error is safe to skip
             if e.args[0].code() != KafkaError.MSG_SIZE_TOO_LARGE:

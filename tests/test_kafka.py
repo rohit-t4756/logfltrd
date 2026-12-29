@@ -3,7 +3,7 @@ import unittest
 from contextlib import redirect_stderr
 from unittest import mock
 
-from confluent_kafka import KafkaError, KafkaException
+from confluent_kafka import KafkaError, KafkaException, TopicPartition
 
 from logfltrd.config import TOPIC
 from logfltrd.utilities import consumer as consumer_module
@@ -21,7 +21,7 @@ class FakeKafkaProducer:
         self.pending = []
         self.delivered = []
 
-    def produce(self, topic, key=None, value=None, on_delivery=None):
+    def produce(self, topic, key=None, value=None, headers=None, on_delivery=None):
         if self.produce_error is not None:
             raise KafkaException(self.produce_error)
         self.pending.append((topic, key, value, on_delivery))
@@ -71,6 +71,10 @@ class FakeKafkaConsumer:
         self.subscribed = None
         self.paused = False
         self.seeks = []
+        # Partition -> (first offset, one past the last) and partition -> committed offset
+        self.watermarks = {}
+        self.committed_offsets = {}
+        self.assigned = None
 
     def assignment(self):
         return ["partition"]
@@ -89,6 +93,18 @@ class FakeKafkaConsumer:
 
     def poll(self, timeout):
         return self.messages.pop(0) if self.messages else None
+
+    def list_topics(self, topic, timeout=None):
+        return mock.Mock(topics={topic: mock.Mock(partitions=dict.fromkeys(self.watermarks))})
+
+    def committed(self, partitions, timeout=None):
+        return [TopicPartition(p.topic, p.partition, self.committed_offsets.get(p.partition, -1001)) for p in partitions]
+
+    def get_watermark_offsets(self, partition, timeout=None):
+        return self.watermarks[partition.partition]
+
+    def assign(self, partitions):
+        self.assigned = {p.partition: p.offset for p in partitions}
 
     def commit(self, message=None, offsets=None, asynchronous=True):
         # Per-record commits store the value; batch commits store {partition: next offset}
@@ -208,6 +224,30 @@ class TestConsumer(unittest.TestCase):
         consumer = self.make([])
         consumer.stop()
         self.assertFalse(consumer.wait(60))
+
+    def test_backlog_stops_at_the_records_that_were_waiting(self):
+        consumer = self.make([FakeMessage(b"b", partition=0, offset=6), FakeMessage(b"late", partition=0, offset=7),
+                                    FakeMessage(b"c", partition=1, offset=0)])
+        fake = consumer.consumer
+        fake.watermarks = {0: (2, 7), 1: (0, 1), 2: (4, 4)}
+        fake.committed_offsets = {0: 6}
+        self.assertEqual([msg.value() for msg in consumer.backlog('dead_letter')], [b"b", b"c"])
+        self.assertEqual(fake.assigned, {0: 6, 1: 0})
+        self.assertEqual(fake.commits, [b"b", b"c"])
+
+    def test_backlog_can_look_without_committing(self):
+        consumer = self.make([FakeMessage(b"a", offset=0)])
+        fake = consumer.consumer
+        fake.watermarks = {0: (0, 1)}
+        self.assertEqual(len(list(consumer.backlog('dead_letter', commit=False))), 1)
+        self.assertEqual(fake.commits, [])
+
+    def test_empty_backlog_ends_at_once(self):
+        consumer = self.make([])
+        fake = consumer.consumer
+        fake.watermarks = {0: (3, 3)}
+        fake.committed_offsets = {0: 3}
+        self.assertEqual(list(consumer.backlog('dead_letter')), [])
 
     def test_other_errors_raise(self):
         consumer = self.make([FakeMessage(error=KafkaError(KafkaError._TRANSPORT))])

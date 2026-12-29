@@ -7,9 +7,10 @@ import unittest
 from contextlib import redirect_stderr
 from http.server import BaseHTTPRequestHandler, HTTPServer
 
-from logfltrd.config import DESTINATIONS
-from logfltrd.http_handler import batch_messages, decode_request_log, parse_args
+from logfltrd.config import DESTINATIONS, parse_headers
+from logfltrd.http_handler import batch_messages, decode_request_log, handle_batch, parse_args
 from logfltrd.proto_schemas import log_pb2, pre_request_pb2
+from logfltrd.utilities.dead_letter import DESTINATION, UNDECODABLE
 from logfltrd.utilities.http_shipper import HttpShipper
 
 
@@ -70,11 +71,15 @@ class TestDestinations(unittest.TestCase):
 
 
 class FakeMessage:
-    def __init__(self, value):
+    def __init__(self, value, headers=None):
         self._value = value
+        self._headers = headers
 
     def value(self):
         return self._value
+
+    def headers(self):
+        return self._headers
 
 
 class FakeConsumer:
@@ -189,13 +194,20 @@ class TestHttpShipper(unittest.TestCase):
         self.assertEqual(len(api.bodies), len(statuses) + 1)
         self.assertEqual((shipper.sent, shipper.dropped), (2, 0))
 
-    def test_invalid_batch_is_dropped_without_retry(self):
+    def test_rejected_batch_is_split_so_only_the_bad_record_is_dropped(self):
         for status in (400, 413, 422):
             with self.subTest(status=status):
-                handled, shipper, api = self.run_send([status])
+                rejected = []
+                # The batch of two is rejected, then the first half; the second half is accepted
+                handled, shipper, api = self.run_send([status, status], on_reject=lambda record, reason: rejected.append((record.trace_id, reason)))
                 self.assertTrue(handled)
-                self.assertEqual(len(api.bodies), 1)
-                self.assertEqual((shipper.sent, shipper.dropped), (0, 2))
+                self.assertEqual([len(body["anomalies"]) for body in api.bodies], [2, 1, 1])
+                self.assertEqual((shipper.sent, shipper.dropped), (1, 1))
+                self.assertEqual(rejected, [("t0", f"rejected_{status}")])
+
+    def test_stop_while_sending_the_second_half_leaves_the_batch_unhandled(self):
+        handled, shipper, api = self.run_send([400, 200, 503], wait=lambda seconds: False)
+        self.assertFalse(handled)
 
     def test_stop_while_retrying_leaves_the_batch_unhandled(self):
         handled, shipper, api = self.run_send([503, 503], wait=lambda seconds: False)
@@ -214,6 +226,64 @@ class TestHttpShipper(unittest.TestCase):
         self.assertFalse(shipper.send([make_record(0)], wait))
         self.assertEqual(waits, [1, 2, 4, 4, 4])
         self.assertEqual(shipper.dropped, 0)
+
+
+class FakeShipper:
+    """Rejects the records whose trace ID is listed."""
+
+    def __init__(self, bad=(), handled=True):
+        self.bad, self.handled, self.received = bad, handled, []
+
+    def send(self, records, wait, on_reject):
+        self.received += [record.trace_id for record in records]
+        for record in records:
+            if record.trace_id in self.bad:
+                on_reject(record, "rejected_422")
+        return self.handled
+
+
+class FakeDeadLetters:
+    def __init__(self):
+        self.sent = []
+
+    def send(self, msg, reason, destination=None):
+        self.sent.append((msg.value(), reason, destination))
+
+
+class TestHandleBatch(unittest.TestCase):
+    def handle(self, batch, shipper):
+        dead_letters = FakeDeadLetters()
+        with redirect_stderr(io.StringIO()):
+            handled = handle_batch(batch, shipper, dead_letters, "log_service", wait=None)
+        return handled, dead_letters.sent
+
+    def test_failed_records_are_set_aside_and_the_rest_delivered(self):
+        good, bad, broken = make_record(0).SerializeToString(), make_record(1).SerializeToString(), b"\xff" * 8
+        shipper = FakeShipper(bad=["t1"])
+        handled, set_aside = self.handle([FakeMessage(broken), FakeMessage(good), FakeMessage(bad)], shipper)
+        self.assertTrue(handled)
+        self.assertEqual(shipper.received, ["t0", "t1"])
+        self.assertEqual(set_aside, [(broken, UNDECODABLE, "log_service"), (bad, "rejected_422", "log_service")])
+
+    def test_replayed_record_goes_only_to_the_destination_that_failed(self):
+        batch = [FakeMessage(make_record(i).SerializeToString(), [(DESTINATION, dest)]) for i, dest in enumerate([b"storage", b"log_service"])]
+        shipper = FakeShipper()
+        self.assertEqual(self.handle(batch, shipper), (True, []))
+        self.assertEqual(shipper.received, ["t1"])
+
+    def test_stopping_leaves_the_batch_unhandled(self):
+        self.assertFalse(self.handle([FakeMessage(make_record(0).SerializeToString())], FakeShipper(handled=False))[0])
+
+
+class TestParseHeaders(unittest.TestCase):
+    def test_reads_pairs(self):
+        self.assertEqual(parse_headers("api-key=abc==, authorization=Basic%20x"), {"api-key": "abc==", "authorization": "Basic x"})
+        self.assertEqual(parse_headers(""), {})
+
+    def test_bad_format_does_not_show_the_key(self):
+        with self.assertRaises(ValueError) as caught:
+            parse_headers("secret")
+        self.assertNotIn("secret", str(caught.exception))
 
 
 if __name__ == '__main__':
