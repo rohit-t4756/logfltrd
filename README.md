@@ -113,8 +113,8 @@ The model remembers which messages appear in your healthy logs. It scores a new 
 closest of them, from 0 (nothing in common) to 1 (the same words). Logs are forwarded when they are `WARN` or above, or
 have no level, and score below 0.7.
 
-It's this simple because the alternatives did worse on real logs. The IsolationForest it replaced did no better than
-chance, and a text classifier trained on one system's anomalies found none of the anomalies in our synthetic logs.
+It's this simple because the alternatives did worse. The IsolationForest it replaced flagged nothing on real logs with its
+default cut-off, and its ranking of BGL logs changed a lot with the random seed. A text classifier trained on one system's anomalies found none of the anomalies in our synthetic logs.
 
 **Train it on your own logs.** The default training data is synthetic. For real use, put a dump of healthy logs from
 your system in `data/` and run `python train_model.py --train your_dump.bin`. There's no tool to capture one from Kafka
@@ -139,9 +139,12 @@ What these numbers don't show:
 
 - **The BGL result needs `ALWAYS_FORWARD_FATAL=false`.** BGL logs many routine events as `FATAL`. With the default setting the
   model does no better there than the simple rule.
-- **Known incidents were marked in the training data.** Without that, the model caught only about a third of the incidents in
-  an earlier part of BGL. When Thunderbird's training data was only its first, healthy 877,000 lines, it still caught nearly
-  every anomalous line but 24 of the 31 incidents.
+- **Known incidents were marked in the training data, and Thunderbird depends on it.** Every anomalous line in its test repeats
+  a marked incident, so it shows that the model recognises known problems, not that it finds new ones. With the
+  incidents removed from training and not marked, the model still caught 302 of 321 on BGL, but only 12 of 31 on
+  Thunderbird (52 of 65,069 lines).
+- **Unmarked incidents left in the training data are learned as routine.** The model then caught 30 of 321 incidents on BGL
+  and none on Thunderbird.
 - **Labels are incomplete.** Many of Thunderbird's "false alarms" are messages like `Too many open files`.
 - **Both systems are supercomputers from the 2000s.** Results on web services may differ. The synthetic logs are too easy to
   prove much: the model gets all of them right.
