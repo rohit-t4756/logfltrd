@@ -1,3 +1,4 @@
+import argparse
 import os
 import sys
 import signal
@@ -34,7 +35,7 @@ def is_default_accept(entry, level=DEFAULT_ACCEPT_LEVEL, enabled=ALWAYS_FORWARD_
     return enabled and entry.level >= level
 
 
-def score_stream(entries, model, threshold=DEFAULT_THRESHOLD, batch_size=1):
+def score_stream(entries, model, threshold=DEFAULT_THRESHOLD, batch_size=1, forward_fatal=ALWAYS_FORWARD_FATAL):
     """
     description: Score LogEntry records in batches; Yield each one with the model verdict and the default-accept verdict kept apart
     calls:
@@ -46,15 +47,16 @@ def score_stream(entries, model, threshold=DEFAULT_THRESHOLD, batch_size=1):
         model - fitted FamiliarityModel
         threshold - float, scores below it are flagged
         batch_size - int, records scored per model call; 1 keeps alert latency lowest
+        forward_fatal - bool, False leaves FATAL logs to the model
     out: generator of (log_pb2.LogEntry, float score, bool model_flag, bool default_accept)
     """
     for batch in batched(entries, batch_size):
         scores, flagged = score_rows(model, entries_to_rows(batch), threshold)
         for entry, score, model_flag in zip(batch, scores.tolist(), flagged.tolist()):
-            yield entry, score, model_flag, is_default_accept(entry)
+            yield entry, score, model_flag, is_default_accept(entry, enabled=forward_fatal)
 
 
-def process_stream(entries, model, threshold=DEFAULT_THRESHOLD, batch_size=1):
+def process_stream(entries, model, threshold=DEFAULT_THRESHOLD, batch_size=1, forward_fatal=ALWAYS_FORWARD_FATAL):
     """
     description: Score LogEntry records in batches; Yield each one with its score and verdict (model flag or default-accept)
     calls:
@@ -64,10 +66,24 @@ def process_stream(entries, model, threshold=DEFAULT_THRESHOLD, batch_size=1):
         model - fitted FamiliarityModel
         threshold - float, scores below it are flagged
         batch_size - int, records scored per model call; 1 keeps alert latency lowest
+        forward_fatal - bool, False leaves FATAL logs to the model
     out: generator of (log_pb2.LogEntry, float score, bool is_anomaly); score is always the real model score
     """
-    for entry, score, model_flag, default_accept in score_stream(entries, model, threshold, batch_size):
+    for entry, score, model_flag, default_accept in score_stream(entries, model, threshold, batch_size, forward_fatal):
         yield entry, score, model_flag or default_accept
+
+
+def parse_args(argv=None):
+    """
+    description: Read the detector's options from the command line
+    calls: None
+    args: argv (list of str or None for sys.argv)
+    out: argparse.Namespace
+    """
+    parser = argparse.ArgumentParser(description="Score normalised logs and forward the unusual ones.")
+    parser.add_argument("--forward-fatal", action=argparse.BooleanOptionalAction, default=ALWAYS_FORWARD_FATAL,
+                        help="forward every FATAL log, even ones the model knows are routine (default: $ALWAYS_FORWARD_FATAL, or on)")
+    return parser.parse_args(argv)
 
 
 def decode_log_entry(log_bytes):
@@ -114,6 +130,7 @@ if __name__ == '__main__':
     """
     description: Load the model and its cut-off; Score every normalised log from Kafka; Forward model-flagged and default-accept logs; Report counts on stop
     calls:
+        parse_args() - CLI options
         ModelPersistence.load() - read the fitted model
         ModelPersistence.load_metadata() - read the sidecar for the cut-off
         Consumer.consume() - yield normalised logs; commit each after it is handled
@@ -121,11 +138,12 @@ if __name__ == '__main__':
         score_stream() - score each log; keep model flag and default-accept apart for the summary
         to_request_log() - package a flagged log with its score
         Producer.produce() - send each RequestLog to the anomalous topic for the HTTP receiver
-    args: None
+    args: CLI arguments
     out: None
     """
 
     # | | | Initialise
+    args = parse_args()
     persistence = ModelPersistence(MODEL_DIR)
     try:
         model = persistence.load(MODEL_FILE)
@@ -142,7 +160,7 @@ if __name__ == '__main__':
 
     start_http_server(METRICS_PORTS['detector'], addr=METRICS_HOST)
     # | | | Operation
-    print(f"Anomaly detector started (threshold {threshold}).", file=sys.stderr)
+    print(f"Anomaly detector started (threshold {threshold}, FATAL rule {'on' if args.forward_fatal else 'off'}).", file=sys.stderr)
     seen = 0
     flagged = 0
     skipped = 0
@@ -154,16 +172,16 @@ if __name__ == '__main__':
             if entry is None:
                 skipped += 1
                 continue
-            for entry, score, model_flag, default_accept in score_stream([entry], model, threshold):
+            for entry, score, model_flag, default_accept in score_stream([entry], model, threshold, forward_fatal=args.forward_fatal):
                 seen += 1
                 LOGS_SEEN.inc()
                 if model_flag or default_accept:
                     # Anomaly: hand entry and score to the HTTP shipper 
+                    # Pass the incoming key through so a key chosen upstream keeps its partitioning
+                    p.produce(to_request_log(entry, score).SerializeToString(), 'log_anomaly_detector', key=msg.key())
                     flagged += 1
                     if not model_flag:
                         default_accepted += 1
-                    # Pass the incoming key through so a key chosen upstream keeps its partitioning
-                    p.produce(to_request_log(entry, score).SerializeToString(), 'log_anomaly_detector', key=msg.key())
                     LOGS_FORWARDED.labels(reason="flagged by ML model" if model_flag else "log level fatal").inc()
                 # Routine log: let it go
     finally:
