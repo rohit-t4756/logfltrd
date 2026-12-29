@@ -5,7 +5,8 @@ import unittest
 from contextlib import redirect_stderr
 
 from logfltrd.proto_schemas import log_pb2, pre_request_pb2
-from logfltrd.anomaly_detector import decode_log_entry, is_default_accept, process_stream, to_request_log
+from logfltrd.anomaly_detector import decode_log_entry, is_default_accept, parse_args, process_stream, to_request_log
+from logfltrd.config import ALWAYS_FORWARD_FATAL
 from logfltrd.features import FamiliarityModel, entries_to_rows
 from logfltrd.paths import PROJECT_ROOT
 from tests.test_model import SEED, generate_entries
@@ -54,6 +55,12 @@ class TestProcessStream(unittest.TestCase):
             # The score stays the real model score; default-accept only changes the verdict
             self.assertEqual(score, plain)
 
+    def test_fatal_is_left_to_the_model_when_the_rule_is_off(self):
+        fatal = log_pb2.LogEntry(level=log_pb2.LOG_LEVEL_FATAL, normalised_message="Kernel panic at [HEX]")
+        for forward_fatal in (True, False):
+            [(_, _, flag)] = process_stream([fatal], self.model, threshold=-10.0, forward_fatal=forward_fatal)
+            self.assertEqual(flag, forward_fatal)
+
     def test_empty_stream_yields_nothing(self):
         self.assertEqual(list(process_stream(iter([]), self.model)), [])
 
@@ -77,6 +84,15 @@ class TestIsDefaultAccept(unittest.TestCase):
     def test_custom_level_widens_the_rule(self):
         self.assertTrue(is_default_accept(self.entry(log_pb2.LOG_LEVEL_ERROR), level=log_pb2.LOG_LEVEL_ERROR))
         self.assertFalse(is_default_accept(self.entry(log_pb2.LOG_LEVEL_WARN), level=log_pb2.LOG_LEVEL_ERROR))
+
+
+class TestParseArgs(unittest.TestCase):
+    def test_fatal_rule_can_be_set_from_the_command_line(self):
+        self.assertTrue(parse_args(["--forward-fatal"]).forward_fatal)
+        self.assertFalse(parse_args(["--no-forward-fatal"]).forward_fatal)
+
+    def test_fatal_rule_defaults_to_the_config(self):
+        self.assertEqual(parse_args([]).forward_fatal, ALWAYS_FORWARD_FATAL)
 
 
 class TestToRequestLog(unittest.TestCase):
