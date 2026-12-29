@@ -9,6 +9,8 @@ from google.protobuf.message import DecodeError
 from logfltrd.config import DESTINATIONS
 from logfltrd.proto_schemas import pre_request_pb2
 from logfltrd.utilities.consumer import Consumer
+from logfltrd.utilities.dead_letter import DESTINATION, DeadLetterQueue, UNDECODABLE, read_headers
+from logfltrd.utilities.producer import Producer
 from logfltrd.utilities.http_shipper import HttpShipper, DEFAULT_TIMEOUT
 
 from prometheus_client import start_http_server
@@ -35,7 +37,7 @@ def decode_request_log(record_bytes):
         record.ParseFromString(record_bytes)
     except DecodeError:
         # Reason: One bad record; skip it and keep going
-        print("Undecodable record; skipping it.", file=sys.stderr)
+        print("Undecodable record.", file=sys.stderr)
         return None
     return record
 
@@ -76,16 +78,48 @@ def batch_messages(consumer, batch_size=DEFAULT_BATCH_SIZE, max_wait=DEFAULT_MAX
 
 class DryRunShipper(HttpShipper):
     """
-    description: Stand-in for HttpShipper that prints each JSON body to stdout instead of POSTing; For use before the API exists
+    description: Stand-in for HttpShipper that prints each body as JSON to stdout instead of POSTing
     calls: None
     args: same as HttpShipper
     out: None
     """
 
     def post(self, body):
-        sys.stdout.write(body.decode("utf-8") + "\n")
+        sys.stdout.write(self.format.to_text(body) + "\n")
         sys.stdout.flush()
-        return 200
+        return 0
+
+
+def handle_batch(batch, shipper, dead_letters, dest, wait):
+    """
+    description: Send one batch of messages; Set aside the ones that can't be decoded or that the destination rejects
+    calls:
+        read_headers() - skip replayed records meant for another destination
+        decode_request_log() - decode each message
+        HttpShipper.send() - deliver them, retrying until it is handled
+        DeadLetterQueue.send() - set a record aside
+    args:
+        batch - list of confluent_kafka.Message
+        shipper - HttpShipper
+        dead_letters - DeadLetterQueue
+        dest - str, key into config.DESTINATIONS
+        wait - callable taking seconds; returns False if the process is stopping
+    out: bool, True once every message is handled, so the batch can be committed
+    """
+    records, messages = [], {}
+    for msg in batch:
+        # A replayed record names the destination that failed; the others already have it
+        if read_headers(msg).get(DESTINATION, dest) != dest:
+            continue
+        record = decode_request_log(msg.value())
+        if record is None:
+            dead_letters.send(msg, UNDECODABLE, dest)
+            continue
+        records.append(record)
+        messages[id(record)] = msg
+    if not records:
+        return True
+    return shipper.send(records, wait, lambda record, reason: dead_letters.send(messages[id(record)], reason, dest))
 
 
 # | CLI
@@ -119,8 +153,7 @@ if __name__ == '__main__':
     calls:
         parse_args() - CLI options
         batch_messages() - group polled messages into batches
-        decode_request_log() - decode each message in a batch
-        HttpShipper.send() - deliver each batch, retrying until it is handled
+        handle_batch() - deliver each batch, and set aside what can't be delivered
         Consumer.wait() - pause between retries without leaving the group
         Consumer.commit() - store the batch's offsets once it is handled
     args: None
@@ -129,9 +162,11 @@ if __name__ == '__main__':
 
     # | | | Initialise
     args = parse_args()
+    dest = DESTINATIONS[args.dest]
     shipper_class = DryRunShipper if args.dry_run else HttpShipper
-    shipper = shipper_class(args.url, timeout=args.timeout, raw=DESTINATIONS[args.dest]["raw"])
-    c = Consumer(DESTINATIONS[args.dest]["group"])
+    shipper = shipper_class(args.url, timeout=args.timeout, raw=dest["raw"], payload_format=dest["format"], headers=dest["headers"])
+    dead_letters = DeadLetterQueue(Producer(), f"shipper_{args.dest}")
+    c = Consumer(dest["group"])
     # Graceful shutdown: try to send and commit the open batch, then exit
     signal.signal(signal.SIGINT, c.stop)
     signal.signal(signal.SIGTERM, c.stop)
@@ -142,17 +177,13 @@ if __name__ == '__main__':
     target = "stdout (dry run)" if args.dry_run else args.url
     print(f"HTTP shipper started (destination {args.dest}, target {target}, batch {args.batch_size}, max wait {args.max_wait}s).", file=sys.stderr)
     batches = 0
-    skipped = 0
     try:
         for batch in batch_messages(c, args.batch_size, args.max_wait):
-            records = [record for record in (decode_request_log(msg.value()) for msg in batch) if record is not None]
-            skipped += len(batch) - len(records)
-            if records:
-                if not shipper.send(records, c.wait):
-                    print(f"Stopped before {len(records)} records could be sent; Kafka keeps them for the next run.", file=sys.stderr)
-                    break
-                batches += 1
-            # Commit only once the batch is handled (sent, or rejected as invalid), so a crash before this replays it
+            if not handle_batch(batch, shipper, dead_letters, args.dest, c.wait):
+                print(f"Stopped before all of {len(batch)} records could be sent; Kafka keeps them for the next run.", file=sys.stderr)
+                break
+            batches += 1
+            # Commit only once the batch is handled (sent or set aside), so a crash before this replays it
             c.commit(batch)
     except BrokenPipeError:
         # Reason: Dry-run output closed by the next process
@@ -160,4 +191,4 @@ if __name__ == '__main__':
         print("Downstream closed the pipe. HTTP shipper shut down.", file=sys.stderr)
     finally:
         c.close()
-        print(f"HTTP shipper stopped after {batches} batches ({shipper.sent} sent, {shipper.dropped} dropped, {skipped} skipped).", file=sys.stderr)
+        print(f"HTTP shipper stopped after {batches} batches ({shipper.sent} sent, {shipper.dropped} rejected).", file=sys.stderr)

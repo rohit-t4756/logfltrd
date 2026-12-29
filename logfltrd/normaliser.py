@@ -12,6 +12,7 @@ from google.protobuf.message import DecodeError
 
 from logfltrd.utilities.producer import Producer
 from logfltrd.utilities.consumer import Consumer
+from logfltrd.utilities.dead_letter import DeadLetterQueue, TOO_LARGE, UNDECODABLE
 
 from prometheus_client import Counter, start_http_server
 from logfltrd.config import METRICS_PORTS, METRICS_HOST
@@ -117,7 +118,7 @@ def process_log_entry(log_bytes):
         log_entry.ParseFromString(log_bytes)
     except DecodeError:
         # Reason: One bad record; skip it and keep going
-        print("Undecodable record; skipping it.", file=sys.stderr)
+        print("Undecodable record.", file=sys.stderr)
         return None
 
     # Normalise the log message
@@ -133,12 +134,14 @@ if __name__ == "__main__":
         Consumer.consume() - yield raw logs; commit each after it is handled
         process_log_entry() - decode, normalise and re-serialise one log
         Producer.produce() - send the normalised log and wait for its delivery
+        DeadLetterQueue.send() - set aside a log that can't be decoded or sent on
     args: None
     out: None
     """
 
     # | | | Initialise producer and consumer
     p = Producer()
+    dead_letters = DeadLetterQueue(p, "normaliser")
     c = Consumer(os.getenv("NORMALISER_GROUP", "normaliser_group"))
     # Graceful shutdown: finish and commit the current record, then exit
     signal.signal(signal.SIGINT, c.stop)
@@ -152,10 +155,13 @@ if __name__ == "__main__":
         for msg in c.consume(['log_generator']):
             LOGS_SEEN.inc()
             serialised_normalised_log_entry = process_log_entry(msg.value())
-            if serialised_normalised_log_entry is not None:
-                # Pass the incoming key through so a key chosen upstream keeps its partitioning
-                p.produce(serialised_normalised_log_entry, 'log_normalizer', key=msg.key())
+            if serialised_normalised_log_entry is None:
+                dead_letters.send(msg, UNDECODABLE)
+            # Pass the incoming key through so a key chosen upstream keeps its partitioning
+            elif p.produce(serialised_normalised_log_entry, 'log_normalizer', key=msg.key()):
                 LOGS_NORMALISED.inc()
+            else:
+                dead_letters.send(msg, TOO_LARGE)
             processed += 1
     finally:
         c.close()

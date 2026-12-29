@@ -12,6 +12,7 @@ from logfltrd.paths import MODEL_DIR
 from logfltrd.utilities.model_persistence import ModelPersistence
 from logfltrd.utilities.producer import Producer
 from logfltrd.utilities.consumer import Consumer
+from logfltrd.utilities.dead_letter import DeadLetterQueue, TOO_LARGE, UNDECODABLE
 
 from prometheus_client import Counter, start_http_server
 from logfltrd.config import ALWAYS_FORWARD_FATAL, METRICS_PORTS, METRICS_HOST
@@ -98,7 +99,7 @@ def decode_log_entry(log_bytes):
         entry.ParseFromString(log_bytes)
     except DecodeError:
         # Reason: One bad record; skip it and keep going
-        print("Undecodable record; skipping it.", file=sys.stderr)
+        print("Undecodable record.", file=sys.stderr)
         return None
     return entry
 
@@ -138,6 +139,7 @@ if __name__ == '__main__':
         score_stream() - score each log; keep model flag and default-accept apart for the summary
         to_request_log() - package a flagged log with its score
         Producer.produce() - send each RequestLog to the anomalous topic for the HTTP receiver
+        DeadLetterQueue.send() - set aside a log that can't be decoded or sent on
     args: CLI arguments
     out: None
     """
@@ -153,6 +155,7 @@ if __name__ == '__main__':
         sys.exit(1)
     threshold = persistence.load_metadata(MODEL_FILE).get("threshold", DEFAULT_THRESHOLD)
     p = Producer()
+    dead_letters = DeadLetterQueue(p, "detector")
     c = Consumer(os.getenv("DETECTOR_GROUP", "detector_group"))
     # Graceful shutdown: finish and commit the current record, then exit
     signal.signal(signal.SIGINT, c.stop)
@@ -170,6 +173,7 @@ if __name__ == '__main__':
         for msg in c.consume(['log_normalizer']):
             entry = decode_log_entry(msg.value())
             if entry is None:
+                dead_letters.send(msg, UNDECODABLE)
                 skipped += 1
                 continue
             for entry, score, model_flag, default_accept in score_stream([entry], model, threshold, forward_fatal=args.forward_fatal):
@@ -178,7 +182,9 @@ if __name__ == '__main__':
                 if model_flag or default_accept:
                     # Anomaly: hand entry and score to the HTTP shipper 
                     # Pass the incoming key through so a key chosen upstream keeps its partitioning
-                    p.produce(to_request_log(entry, score).SerializeToString(), 'log_anomaly_detector', key=msg.key())
+                    if not p.produce(to_request_log(entry, score).SerializeToString(), 'log_anomaly_detector', key=msg.key()):
+                        dead_letters.send(msg, TOO_LARGE)
+                        continue
                     flagged += 1
                     if not model_flag:
                         default_accepted += 1

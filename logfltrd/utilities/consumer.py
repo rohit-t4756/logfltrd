@@ -121,6 +121,44 @@ class Consumer:
             # Reached only when the caller asks for the next record, i.e. after it handled this one
             self.consumer.commit(message=msg, asynchronous=False)
 
+    def backlog(self, topic_key: str, commit: bool = True) -> Iterator[Message]:
+        """
+        description: Yield the records that were waiting in a topic when this was called, then stop; Later ones are left for the next call
+        calls:
+            KafkaConsumer.committed() / get_watermark_offsets() - find where to start and end
+            KafkaConsumer.assign() - read every partition, without joining the group
+            poll() - fetch the next record
+        args:
+            topic_key - key into config.TOPIC
+            commit - bool, commit each record when the caller asks for the next; False only looks
+        out: generator of confluent_kafka.Message
+        """
+        topic = TOPIC[topic_key]
+        partitions = self.consumer.list_topics(topic, timeout=10).topics[topic].partitions
+        if not partitions:
+            return
+        starts, ends = [], {}
+        for committed in self.consumer.committed([TopicPartition(topic, partition) for partition in partitions], timeout=10):
+            low, high = self.consumer.get_watermark_offsets(committed, timeout=10)
+            # A partition with nothing committed yet has a negative offset
+            start = max(committed.offset, low)
+            if start < high:
+                starts.append(TopicPartition(topic, committed.partition, start))
+                ends[committed.partition] = high
+        if starts:
+            self.consumer.assign(starts)
+
+        while self.running and ends:
+            msg = self.poll()
+            if msg is None or msg.partition() not in ends:
+                continue
+            if msg.offset() < ends[msg.partition()]:
+                yield msg
+                if commit:
+                    self.consumer.commit(message=msg, asynchronous=False)
+            if msg.offset() + 1 >= ends[msg.partition()]:
+                del ends[msg.partition()]
+
     def close(self):
         """
         description: Leave the consumer group cleanly so its partitions are reassigned at once
