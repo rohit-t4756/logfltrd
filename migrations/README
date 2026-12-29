@@ -1,1 +1,6 @@
-Generic single-database configuration.
+Database schema changes, applied in order by Alembic.
+
+alembic upgrade head                      apply every change (needs DATABASE_URL)
+alembic revision -m "what changed"        start a new one
+
+Don't edit a migration that has already been applied; create a new one instead.
